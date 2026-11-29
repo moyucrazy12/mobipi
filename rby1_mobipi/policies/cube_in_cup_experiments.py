@@ -18,6 +18,7 @@ from robomimic.utils.rby1_relative_cartesian import transform_to_pose9, encode_r
 # Experiment profiles may share one unchanged dataset/action representation.
 EXPERIMENT_PROFILES = {name: name for name in EXPERIMENTS}
 EXPERIMENT_PROFILES['relative_10d_constrained_e50'] = 'relative_10d'
+EXPERIMENT_PROFILES['relative_10d_constrained_v2_e50'] = 'relative_10d'
 
 VERSION = 1
 CONFIG_DIR = Path(__file__).with_name('configs')

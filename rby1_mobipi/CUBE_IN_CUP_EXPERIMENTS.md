@@ -3,6 +3,34 @@
 Use `rby1_mobipi`, the current Python package name. No `rby1` compatibility package
 is provided. This guide covers offline training; it does not control WBC or a robot.
 
+## Bounding-box v2: relative 10D, 50 epochs
+
+Use profile `relative_10d_constrained_v2_e50` on branch
+`feat/cube-in-cup-constrained-e50`. Pull the branch and update the pinned RoboMimic
+submodule as described below. No dependency changes are required for v2.
+Privately obtain `cube_in_cup_bounding_box_v2_relative_10d.hdf5` (4,739,504,251 bytes).
+SHA-256: `3483de67d04cc26e8a189ae0ab1114ab4507a218aed6c133a4b0be7d45e471d4`.
+This session-008 dataset has 31 demos (27 train / 4 validation), 18,032 samples,
+15,702 training windows and 2,330 validation windows. Original failed sequences
+000, 013 and 016 are excluded. Full passes give 1,963 updates/epoch, 98,150 over
+50 epochs, and 292 validation batches. The v1 profile and its checksum are unchanged.
+
+```bash
+export DATASET_DIR=/private/path/to/datasets
+export RESULTS_DIR=/private/path/to/results
+export PYTHONPATH="$PWD:$PWD/external/robomimic${PYTHONPATH:+:$PYTHONPATH}"
+printf '%s  %s\n' 3483de67d04cc26e8a189ae0ab1114ab4507a218aed6c133a4b0be7d45e471d4 \
+  "$DATASET_DIR/cube_in_cup_bounding_box_v2_relative_10d.hdf5" | sha256sum -c -
+python -m rby1_mobipi.policies.cube_in_cup_experiments train \
+  --experiment relative_10d_constrained_v2_e50 \
+  --dataset "$DATASET_DIR/cube_in_cup_bounding_box_v2_relative_10d.hdf5" \
+  --output "$RESULTS_DIR/relative_10d_constrained_v2_e50_run1" --device cuda
+```
+
+Use a new output directory. Same Adam/LR 1e-4, batch 8, seed 2026, 2/16/8 horizons,
+DDIM 100/10, EMA, fixed-anchor representation, binary gripper and checkpoint rules
+as v1. The new profile checks the v2 file checksum and starts fresh.
+
 ## New constrained-layout run: 50 epochs
 
 Profile: `relative_10d_constrained_e50`. Uses 31 new session-006 demonstrations,
