@@ -3,6 +3,9 @@
 Use `rby1_mobipi`, the current Python package name. No `rby1` compatibility package
 is provided. This guide covers offline training; it does not control WBC or a robot.
 
+For the current combined dataset, use the
+[cleaned 60-demo profile](#cleaned-combined-60-demo-relative-policy).
+
 ## Bounding-box v2: relative 10D, 50 epochs
 
 Use profile `relative_10d_constrained_v2_e50` on branch
@@ -250,3 +253,37 @@ Share Git/submodule SHAs, dataset checksums, saved config, software/GPU details,
 checkpoint epoch, validation curves and offline JSON privately using identical
 stride/seed settings. Keep unsuccessful/missing gripper transitions in comparisons.
 See [README.md](README.md) for the wider MobiPi workflows.
+
+## Cleaned combined 60-demo relative policy
+
+Use the committed `policies/configs/cube_relative_10d_cleaned60_e50.json` through
+this launcher; no private JSON or conversion scripts are needed on the training
+machine. Download `cube_in_cup_combined_cleaned60_relative_10d.hdf5` from the team.
+The profile checks its SHA-256 before training and refuses an existing output
+root. It excludes v1 recording demo_23 and v2 recording demo_6, preserves the
+remaining source splits and uses cleaned episode boundaries.
+
+From the repository root, in the existing CubeInCup Python environment:
+
+```bash
+export PYTHONPATH="$PWD:$PWD/external/robomimic${PYTHONPATH:+:$PYTHONPATH}"
+python -m rby1_mobipi.policies.cube_in_cup_experiments train \
+  --experiment relative_10d_cleaned60_e50 \
+  --dataset /path/to/cube_in_cup_combined_cleaned60_relative_10d.hdf5 \
+  --output /path/to/NEW/training_results \
+  --device cuda
+```
+
+This is the same relative-10D representation, encoders and diffusion architecture:
+50 epochs, batch 8, Adam LR 1e-4, horizons 2/16/8, DDIM 100/10 and EMA .75.
+Both loaders use eight spawned workers, pinned memory, persistent workers and
+prefetch factor two. Each worker opens its own read-only HDF5 handle. Use the
+pinned RoboMimic submodule; the old fork did not wire these options.
+
+There are 53 train / 7 validation demos, 24,696 train / 3,089 validation windows,
+3,087 updates per full epoch and 154,350 over 50 epochs. Validation runs every
+epoch; checkpoints save every five epochs and on new best validation loss.
+Outputs are `OUTPUT/relative_10d_cleaned60_e50/TIMESTAMP/{models,logs,config.json}`.
+Monitor with `python -m tensorboard.main --logdir /path/to/NEW/training_results`.
+The unsuffixed `relative_10d` profile remains the older 15-epoch configuration.
+Dataset and output paths are supplied at launch and are not stored in Git.
