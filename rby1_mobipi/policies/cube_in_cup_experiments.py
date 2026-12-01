@@ -20,6 +20,7 @@ EXPERIMENT_PROFILES = {name: name for name in EXPERIMENTS}
 EXPERIMENT_PROFILES['relative_10d_constrained_e50'] = 'relative_10d'
 EXPERIMENT_PROFILES['relative_10d_constrained_v2_e50'] = 'relative_10d'
 EXPERIMENT_PROFILES['relative_10d_cleaned60_e50'] = 'relative_10d'
+EXPERIMENT_PROFILES['relative_10d_cleaned60_rgbd_e50'] = 'relative_10d'
 
 VERSION = 1
 CONFIG_DIR = Path(__file__).with_name('configs')
@@ -57,6 +58,8 @@ def contract(experiment):
 
 
 def prepare(experiment, source, output):
+    if experiment == 'relative_10d_cleaned60_rgbd_e50':
+        raise ValueError('Use prepare_cube_rgbd to add aligned raw depth to the cleaned RGB dataset')
     experiment = action_representation(experiment)
     if experiment == 'baseline_7d':
         raise ValueError('Baseline is immutable: use its original HDF5; no conversion')
@@ -104,9 +107,22 @@ def prepare(experiment, source, output):
 
 
 def validate(experiment, dataset, source=None):
+    rgbd = experiment == 'relative_10d_cleaned60_rgbd_e50'
+    from .cube_depth import DEPTH_KEYS, DEPTH_SPEC
+    expected_keys = OBS_KEYS + DEPTH_KEYS if rgbd else OBS_KEYS
     experiment = action_representation(experiment)
     counts = {}; worst_pos = 0.; worst_angle = 0.
     with h5py.File(dataset, 'r') as f:
+        if rgbd:
+            if json.loads(f.attrs.get('rgbd_depth_spec', '{}')) != DEPTH_SPEC:
+                raise ValueError('RGB-D preprocessing contract mismatch')
+            reviewed = json.loads(f.attrs['cleaning_manifest'])
+            retained = [e for e in reviewed['episodes'] if e.get('include', True)]
+            if f.attrs['cleaning_review_status'] != 'confirmed' or len(retained) != 60:
+                raise ValueError('Expected confirmed 60-demo cleaning manifest')
+            expected_episodes = {f'demo_{i}': e for i,e in enumerate(retained)}
+            if set(f['data']) != set(expected_episodes):
+                raise ValueError('RGB-D episode coverage differs from cleaning manifest')
         if experiment != 'baseline_7d':
             if json.loads(f.attrs.get('cube_contract', '{}')) != contract(experiment):
                 raise ValueError('Dataset action contract mismatch')
@@ -126,15 +142,29 @@ def validate(experiment, dataset, source=None):
                 raise ValueError(f'{name}: invalid actions')
             if n < 2 or not np.all(np.diff(ep['timestamps'][:]) > 0):
                 raise ValueError(f'{name}: invalid timestamps')
-            if set(ep['obs']) != set(OBS_KEYS):
+            if set(ep['obs']) != set(expected_keys):
                 raise ValueError(f'{name}: unexpected observations')
-            for key in OBS_KEYS:
+            for key in expected_keys:
                 ds = ep['obs'][key]
                 if len(ds) != n:
                     raise ValueError('Observation length mismatch')
                 for start in range(0, n, 128):
                     if not np.isfinite(ds[start:start+128]).all():
                         raise ValueError('Non-finite observations')
+            if rgbd:
+                entry = expected_episodes[name]
+                if n != entry['stop_exclusive'] or name not in split_names(f, entry['split']):
+                    raise ValueError('RGB-D boundary or split differs from cleaning manifest')
+                for key in ('head_rgb','right_wrist_rgb'):
+                    if ep['obs'][key].shape != (n,224,224,3):
+                        raise ValueError('Expected 224x224 RGB')
+                depth, mask = (ep['obs'][key] for key in DEPTH_KEYS)
+                if depth.shape != (n,224,224,1) or mask.shape != depth.shape or depth.dtype != np.float32 or mask.dtype != np.uint8:
+                    raise ValueError('Invalid depth/mask shape or dtype')
+                for start in range(0,n,64):
+                    d, m = depth[start:start+64], mask[start:start+64]
+                    if not ((d >= 0) & (d <= 1)).all() or not np.isin(m,[0,1]).all() or np.any(d[m == 0] != 0):
+                        raise ValueError('Invalid normalized depth/mask values')
             poses = measured_poses(ep['obs']); future = np.minimum(np.arange(n)+1, n-1)
             # One-step checks for incremental labels; exhaustive fixed-anchor windows for D.
             if experiment == 'relative_10d':
@@ -187,7 +217,7 @@ def configuration(experiment, dataset, output):
 def load_training_data(config):
     from robomimic.utils import obs_utils, train_utils
     obs_utils.initialize_obs_utils_with_config(config)
-    keys = config.observation.modalities.obs.low_dim + config.observation.modalities.obs.rgb
+    keys = config.all_obs_keys
     return train_utils.load_data_for_training(config, obs_keys=keys)
 
 
