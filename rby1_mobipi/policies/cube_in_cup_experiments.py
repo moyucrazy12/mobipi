@@ -21,6 +21,7 @@ EXPERIMENT_PROFILES['relative_10d_constrained_e50'] = 'relative_10d'
 EXPERIMENT_PROFILES['relative_10d_constrained_v2_e50'] = 'relative_10d'
 EXPERIMENT_PROFILES['relative_10d_cleaned60_e50'] = 'relative_10d'
 EXPERIMENT_PROFILES['relative_10d_cleaned60_rgbd_e50'] = 'relative_10d'
+EXPERIMENT_PROFILES['relative_10d_cleaned60_depth_leftfill_e50'] = 'relative_10d'
 
 VERSION = 1
 CONFIG_DIR = Path(__file__).with_name('configs')
@@ -58,7 +59,7 @@ def contract(experiment):
 
 
 def prepare(experiment, source, output):
-    if experiment == 'relative_10d_cleaned60_rgbd_e50':
+    if experiment in ('relative_10d_cleaned60_rgbd_e50','relative_10d_cleaned60_depth_leftfill_e50'):
         raise ValueError('Use prepare_cube_rgbd to add aligned raw depth to the cleaned RGB dataset')
     experiment = action_representation(experiment)
     if experiment == 'baseline_7d':
@@ -107,14 +108,17 @@ def prepare(experiment, source, output):
 
 
 def validate(experiment, dataset, source=None):
-    rgbd = experiment == 'relative_10d_cleaned60_rgbd_e50'
-    from .cube_depth import DEPTH_KEYS, DEPTH_SPEC
-    expected_keys = OBS_KEYS + DEPTH_KEYS if rgbd else OBS_KEYS
+    filled_mode = experiment == 'relative_10d_cleaned60_depth_leftfill_e50'
+    rgbd = filled_mode or experiment == 'relative_10d_cleaned60_rgbd_e50'
+    from .cube_depth import DEPTH_KEYS, DEPTH_SPEC, LEFT_FILL_KEYS, LEFT_FILL_SPEC
+    depth_keys = LEFT_FILL_KEYS if filled_mode else DEPTH_KEYS
+    depth_spec = LEFT_FILL_SPEC if filled_mode else DEPTH_SPEC
+    expected_keys = OBS_KEYS + depth_keys if rgbd else OBS_KEYS
     experiment = action_representation(experiment)
     counts = {}; worst_pos = 0.; worst_angle = 0.
     with h5py.File(dataset, 'r') as f:
         if rgbd:
-            if json.loads(f.attrs.get('rgbd_depth_spec', '{}')) != DEPTH_SPEC:
+            if json.loads(f.attrs.get('rgbd_depth_spec', '{}')) != depth_spec:
                 raise ValueError('RGB-D preprocessing contract mismatch')
             reviewed = json.loads(f.attrs['cleaning_manifest'])
             retained = [e for e in reviewed['episodes'] if e.get('include', True)]
@@ -158,13 +162,20 @@ def validate(experiment, dataset, source=None):
                 for key in ('head_rgb','right_wrist_rgb'):
                     if ep['obs'][key].shape != (n,224,224,3):
                         raise ValueError('Expected 224x224 RGB')
-                depth, mask = (ep['obs'][key] for key in DEPTH_KEYS)
-                if depth.shape != (n,224,224,1) or mask.shape != depth.shape or depth.dtype != np.float32 or mask.dtype != np.uint8:
-                    raise ValueError('Invalid depth/mask shape or dtype')
+                depth = ep['obs/right_wrist_depth']
+                if depth.shape != (n,224,224,1) or depth.dtype != np.float32:
+                    raise ValueError('Invalid depth shape or dtype')
+                mask = None if filled_mode else ep['obs/right_wrist_depth_valid']
+                if mask is not None and (mask.shape != depth.shape or mask.dtype != np.uint8):
+                    raise ValueError('Invalid validity shape or dtype')
                 for start in range(0,n,64):
-                    d, m = depth[start:start+64], mask[start:start+64]
-                    if not ((d >= 0) & (d <= 1)).all() or not np.isin(m,[0,1]).all() or np.any(d[m == 0] != 0):
-                        raise ValueError('Invalid normalized depth/mask values')
+                    d = depth[start:start+64]
+                    if not ((d >= 0) & (d <= 1)).all() or (filled_mode and np.any(d == 0)):
+                        raise ValueError('Invalid normalized depth values')
+                    if mask is not None:
+                        m = mask[start:start+64]
+                        if not np.isin(m,[0,1]).all() or np.any(d[m == 0] != 0):
+                            raise ValueError('Invalid depth validity values')
             poses = measured_poses(ep['obs']); future = np.minimum(np.arange(n)+1, n-1)
             # One-step checks for incremental labels; exhaustive fixed-anchor windows for D.
             if experiment == 'relative_10d':

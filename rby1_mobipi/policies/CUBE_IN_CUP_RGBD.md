@@ -147,3 +147,64 @@ parameter updates in BOTH depth and mask encoders, saves/loads a temporary nativ
 checkpoint, and runs a validation batch. It does not invoke training or retain
 checkpoints. CUDA execution and batch-8 GPU memory use require verification on
 the teammate's RTX 5070; no CUDA device was available locally.
+
+## Review candidate: left-filled depth without a mask
+
+New profile: `relative_10d_cleaned60_depth_leftfill_e50`.
+New dataset: `cube_in_cup_combined_cleaned60_depth_leftfill_relative_10d.hdf5`.
+Size: 8720171629 bytes. SHA-256:
+`06efe04ee922ae0388fd1310485e4e4ad1ea84371faab367613df3acb7283f9f`.
+The original RGB and RGB-D-with-mask datasets/profiles are preserved.
+
+This candidate changes only depth preparation and the depth observation schema:
+
+1. Treat zero, negative, NaN and Inf as missing in the original depth image.
+2. In EACH row, scan left to right and propagate the previous valid depth across
+   holes. This matches RealSense `hole_filling_filter(0)`; it is not KNN, a
+   neighborhood average, or temporal filtering.
+3. Set remaining holes (leading gaps or rows without a valid left donor) to 1.
+4. Clip to [0,1] and store float32 `(224,224,1)` depth.
+
+`cube_depth.preprocess_depth_left_fill` implements this without requiring the
+RealSense SDK during training or deployment. The NumPy implementation retains
+recorded float32 precision; it does not round-trip via Z16. It was compared
+against the actual SDK on all 743 frames of v2/demo_1, including exact agreement
+on which holes remain before the fallback. Numeric differences from the SDK's
+Z16 encoding are recorded in the SDK parity report outside Git.
+
+The HDF5 and model receive `right_wrist_depth` ONLY: no
+`right_wrist_depth_valid` observation or mask encoder. A residual-hole mask is
+computed internally for diagnostics, not supplied to the model. RGB and all five
+proprioception keys are unchanged. Values set to 1 are an imputation, not a
+verified one-metre measurement; recorded metric units remain unverified.
+
+The 60 demonstrations, 53/7 split, 27,785 frames, 24,696/3,089 train/validation
+windows, cleaned endpoints and relative-10D targets stay unchanged. Training
+normalization is recomputed by the existing loader from training windows only.
+Settings remain 50 epochs, batch 8, Adam 1e-4, 2/16/8 horizons, DDIM 100/10, EMA
+.75, eight workers per split, pin/persistent memory and prefetch 2, validation
+every epoch, checkpoints every 5 epochs and on best validation. This is a new
+architecture and must start from scratch, without a previous mask checkpoint.
+
+Reproduce to a NEW output path:
+
+```bash
+python -m rby1_mobipi.policies.prepare_cube_rgbd \
+  --depth-mode left-fill \
+  --source /path/to/cube_in_cup_combined_cleaned60_relative_10d.hdf5 \
+  --output /path/to/NEW/cube_in_cup_combined_cleaned60_depth_leftfill_relative_10d.hdf5
+```
+
+Future training command, **after review** (not executed during preparation):
+
+```bash
+python -m rby1_mobipi.policies.cube_in_cup_experiments train \
+  --experiment relative_10d_cleaned60_depth_leftfill_e50 \
+  --dataset /path/to/cube_in_cup_combined_cleaned60_depth_leftfill_relative_10d.hdf5 \
+  --output /path/to/NEW/leftfill_training_results --device cuda
+```
+
+The WBC adapter's corresponding review change detects this new profile and uses
+identical left filling and fallback, with one depth key. RGB-only policies remain supported. The updated runner rejects older
+mask-based checkpoints instead of synthesizing a mask. It needs this matching
+WBC update before a future left-fill checkpoint can be deployed.
