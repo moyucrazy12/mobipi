@@ -180,6 +180,21 @@ collection, augmentation, training and evaluation. The fixed-mount faucet
 environment cannot validate mobile navigation.
 `python -m rby1_mobipi.pipeline.evaluate --help` lists batch evaluation options.
 
+## 7. Real robot mobilization (proof of concept)
+
+`rby1_mobipi/real/mobilize_real.py` runs the same BO + DINO scoring against a
+**real-world** splat trained in the nav2 `map` frame. You build that splat with
+`real_robot/rby1_nav_ws/src/rby1_ros2_slam/scene_capture`. The script outputs a
+`result.json` with the selected `base_link` pose and the nav2 goal (`base_footprint`).
+The robot side, `rby1_nav_ws/src/rby1_ros2_slam/mobilization/nav_goal.py`, reads the
+result, asks for confirmation and sends the goal. See its README for the whole procedure.
+
+```bash
+python -m rby1_mobipi.real.mobilize_real --scene-dir "$REAL_SCENE" \
+    --ref ../../real_robot/recordings/session_008/sequence_000 \
+    --start-pose-json start_pose.json --map-yaml "$MAP_YAML"
+```
+
 Essential dataset/control guards:
 
 ```bash
