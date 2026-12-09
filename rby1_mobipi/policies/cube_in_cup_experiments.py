@@ -48,9 +48,9 @@ def action_representation(experiment):
         raise ValueError(f"Unknown experiment: {experiment}") from exc
 
 
-def contract(experiment):
+def contract(experiment, arm="right"):
     experiment = action_representation(experiment)
-    return dict(version=VERSION, experiment=experiment, frame='WBC world / end_effector_r',
+    return dict(version=VERSION, experiment=experiment, frame=f'WBC world / end_effector_{arm[0]}',
                 quaternion_order='wxyz', resampled=False, source='achieved measured motion',
                 target_alignment='action row i targets measured pose min(i+1,N-1)',
                 gripper='width_m' if experiment == 'baseline_7d' else '-1=open,+1=closed',
@@ -58,7 +58,7 @@ def contract(experiment):
                 anchor='fixed final observation' if experiment == 'relative_10d' else 'incremental world')
 
 
-def prepare(experiment, source, output):
+def prepare(experiment, source, output, *, obs_keys=OBS_KEYS, arm="right"):
     if experiment in ('relative_10d_cleaned60_rgbd_e50','relative_10d_cleaned60_depth_leftfill_e50'):
         raise ValueError('Use prepare_cube_rgbd to add aligned raw depth to the cleaned RGB dataset')
     experiment = action_representation(experiment)
@@ -67,7 +67,7 @@ def prepare(experiment, source, output):
     source, output = Path(source).resolve(), Path(output).resolve()
     if source == output or output.exists():
         raise FileExistsError(output)
-    validate('baseline_7d', source)
+    validate('baseline_7d', source, obs_keys=obs_keys, arm=arm)
     source_hash = sha256(source)
     output.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix=output.name + '.', suffix='.partial', dir=output.parent)
@@ -76,10 +76,10 @@ def prepare(experiment, source, output):
         # Standalone copies are portable; external links/VDS require companion paths.
         shutil.copyfile(source, temp)
         with h5py.File(temp, 'r+') as f:
-            f.attrs['cube_contract'] = json.dumps(contract(experiment), sort_keys=True)
+            f.attrs['cube_contract'] = json.dumps(contract(experiment, arm), sort_keys=True)
             f.attrs['source_sha256'] = source_hash
             # Baseline env metadata describes 7D actions; replace stale action spec.
-            f['data'].attrs['action_spec'] = json.dumps(contract(experiment), sort_keys=True)
+            f['data'].attrs['action_spec'] = json.dumps(contract(experiment, arm), sort_keys=True)
             env = json.loads(f['data'].attrs['env_args'])
             env['env_kwargs'].update(cube_experiment=experiment, cube_source_sha256=source_hash)
             f['data'].attrs['env_args'] = json.dumps(env, sort_keys=True)
@@ -91,7 +91,7 @@ def prepare(experiment, source, output):
                 elif experiment == 'rot6d_10d':
                     actions = np.concatenate((a[:, :3], rotation6d_from_euler(a[:, 3:6]), grip), axis=-1)
                 else:
-                    poses = measured_poses(ep['obs'])
+                    poses = measured_poses(ep['obs'], arm=arm)
                     future = poses[np.minimum(np.arange(len(a)) + 1, len(a) - 1)]
                     pose9 = transform_to_pose9(future).astype(np.float32)
                     ep.create_dataset('actions_eef_cmd', data=pose9)
@@ -99,7 +99,7 @@ def prepare(experiment, source, output):
                     actions = np.concatenate((pose9, grip), axis=-1)
                 del ep['actions']
                 ep.create_dataset('actions', data=actions.astype(np.float32), compression='lzf')
-        validate(experiment, temp, source=source)
+        validate(experiment, temp, source=source, obs_keys=obs_keys, arm=arm)
         # No-clobber publication on same filesystem, including concurrent prepares.
         os.link(temp, output)
     finally:
@@ -107,13 +107,13 @@ def prepare(experiment, source, output):
     return dict(path=str(output), bytes=output.stat().st_size, sha256=sha256(output))
 
 
-def validate(experiment, dataset, source=None):
+def validate(experiment, dataset, source=None, *, obs_keys=OBS_KEYS, arm="right"):
     filled_mode = experiment == 'relative_10d_cleaned60_depth_leftfill_e50'
     rgbd = filled_mode or experiment == 'relative_10d_cleaned60_rgbd_e50'
     from .cube_depth import DEPTH_KEYS, DEPTH_SPEC, LEFT_FILL_KEYS, LEFT_FILL_SPEC
     depth_keys = LEFT_FILL_KEYS if filled_mode else DEPTH_KEYS
     depth_spec = LEFT_FILL_SPEC if filled_mode else DEPTH_SPEC
-    expected_keys = OBS_KEYS + depth_keys if rgbd else OBS_KEYS
+    expected_keys = (*obs_keys, *depth_keys) if rgbd else obs_keys
     experiment = action_representation(experiment)
     counts = {}; worst_pos = 0.; worst_angle = 0.
     with h5py.File(dataset, 'r') as f:
@@ -128,7 +128,7 @@ def validate(experiment, dataset, source=None):
             if set(f['data']) != set(expected_episodes):
                 raise ValueError('RGB-D episode coverage differs from cleaning manifest')
         if experiment != 'baseline_7d':
-            if json.loads(f.attrs.get('cube_contract', '{}')) != contract(experiment):
+            if json.loads(f.attrs.get('cube_contract', '{}')) != contract(experiment, arm):
                 raise ValueError('Dataset action contract mismatch')
         elif 'cube_contract' in f.attrs:
             raise ValueError('Converted data cannot be used as the baseline')
@@ -176,7 +176,7 @@ def validate(experiment, dataset, source=None):
                         m = mask[start:start+64]
                         if not np.isin(m,[0,1]).all() or np.any(d[m == 0] != 0):
                             raise ValueError('Invalid depth validity values')
-            poses = measured_poses(ep['obs']); future = np.minimum(np.arange(n)+1, n-1)
+            poses = measured_poses(ep['obs'], arm=arm); future = np.minimum(np.arange(n)+1, n-1)
             # One-step checks for incremental labels; exhaustive fixed-anchor windows for D.
             if experiment == 'relative_10d':
                 if not np.array_equal(a[:, :9], ep['actions_eef_cmd'][:]) or not np.array_equal(a[:, 9:], ep['actions_gripper'][:]):
@@ -210,7 +210,7 @@ def validate(experiment, dataset, source=None):
                         np.testing.assert_array_equal(ep['actions'][:, :6], base['actions'][:, :6])
                     elif experiment == 'rot6d_10d':
                         np.testing.assert_array_equal(ep['actions'][:, :3], base['actions'][:, :3])
-                    for key in OBS_KEYS:
+                    for key in obs_keys:
                         for start in range(0, len(ep['actions']), 128):
                             np.testing.assert_array_equal(ep['obs'][key][start:start+128], base['obs'][key][start:start+128])
         return dict(experiment=experiment, splits=counts, max_position_error_m=worst_pos,

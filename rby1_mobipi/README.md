@@ -94,6 +94,41 @@ Use `--help` for layout, style and collection options.
 
 ## 3. Training datasets
 
+### CloseDrawer WBC recordings with the CubeInCup training recipe
+
+This recipe uses physical WBC NPZ recordings with the left arm acting and
+head and left-wrist RGB. The exporter reads the recordings in place. The
+second command preserves the episode splits and writes the relative 10-D
+dataset and a 50-epoch RGB training config. Use the existing MobiPi Python
+environment and initialize the pinned RoboMimic submodule.
+
+```bash
+git submodule update --init external/robomimic
+conda activate mobipi
+export PYTHONPATH="$PWD:$PWD/external/robomimic${PYTHONPATH:+:$PYTHONPATH}"
+
+RECORDINGS=/path/to/closedrawer/recordings
+RESULTS=../experiment_results/CloseDrawer
+mkdir -p "$RESULTS"
+RUN=$(mktemp -d "$RESULTS/run.XXXXXX")
+
+python -m rby1_mobipi.policies.prepare_dataset --task CloseDrawer \
+  --source "$RECORDINGS" --source-color-order bgr --output "$RUN/recorded_7d.hdf5"
+python -m rby1_mobipi.policies.prepare_dataset --task CloseDrawer \
+  --action-representation relative_10d --source "$RUN/recorded_7d.hdf5" \
+  --output "$RUN/relative_10d.hdf5" --training-config "$RUN/train.json"
+
+python -c 'import torch; assert torch.cuda.is_available(), "CUDA unavailable"' &&
+python -m robomimic.scripts.train --config "$RUN/train.json"
+```
+
+Set `--source-color-order rgb` for recordings that already store RGB. The
+source can be a single `session_NNN` directory, a parent of session directories,
+or an organized directory of `demo_N` recordings. Use `--exclude` with a
+recording path relative to the source to exclude a specific take. Checkpoints
+and training logs go under `$RUN/train`. Training and validation use the
+dataset offline.
+
 Faucet preparation needs the original 100-episode, multi-source collection:
 
 ```bash

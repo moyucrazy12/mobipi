@@ -33,8 +33,8 @@ class GripperHysteresis:
         return 0. if self.closed else self.open_width
 
 
-def measured_poses(obs):
-    return tcp_pose(obs['right_ee_pos'], obs['right_ee_quat'], 'wxyz')
+def measured_poses(obs, arm='right'):
+    return tcp_pose(obs[f'{arm}_ee_pos'], obs[f'{arm}_ee_quat'], 'wxyz')
 
 
 def rotation6d_from_euler(euler):
