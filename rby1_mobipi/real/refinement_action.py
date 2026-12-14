@@ -10,7 +10,7 @@ from time import sleep
 from uuid import uuid4
 
 from rby1_mobipi.paths import experiment_root
-from rby1_mobipi.real.nav2_refinement import RosObservations, load_guard
+from rby1_mobipi.real.nav2_refinement import RosObservations, add_camera_arguments, camera_name, load_guard
 from rby1_mobipi.real.refinement import MOTION_FAULTS, add_reference_arguments, load_cli_reference, read_calibration, refine
 
 
@@ -29,7 +29,7 @@ def result_status(active, stop_reason, cancelled):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--action-name", default="/rby1/refine_navigation")
-    parser.add_argument("--camera-topic", required=True)
+    add_camera_arguments(parser)
     parser.add_argument("--joint-topic", default="/rby1/joint_states")
     parser.add_argument("--odom-topic", default="/rby1/odom")
     parser.add_argument("--head-action", default="/rby1/follow_joint_trajectory")
@@ -41,7 +41,7 @@ def main():
     if args.guard and not args.calibration:
         parser.error("--guard requires a hardware --calibration")
     reference = load_cli_reference(args, parser)
-    jacobian = read_calibration(args.calibration, reference, args.camera_topic) if args.calibration else None
+    jacobian = read_calibration(args.calibration, reference, camera_name(args)) if args.calibration else None
 
     import rclpy
     from rclpy.action import ActionServer, CancelResponse, GoalResponse

@@ -252,6 +252,14 @@ The following commands run from the MobiPi checkout. A portable first-frame
 NPZ needs only `rgb` (uint8 RGB), `joint_names` and `joint_pos` (radians).
 It also works on Jazzy installations without h5py.
 
+If the head camera is not published on ROS, read it from the lab ZMQ camera
+server that the WBC policy runners use (`zmq` in `config/data_config_robot.yaml`
+of `rby1-wbc`, currently `192.168.50.100:5555`, stream `head_rgb`). Replace
+`--camera-topic ...` below with `--camera-zmq 192.168.50.100:5555`. Its frames
+carry no acquisition time, so each frame is requested 0.1 s after the robot is
+verified stationary and stamped at the request. Calibrations are bound to
+`zmq://HOST:PORT/STREAM`; fit and use them with the same camera arguments.
+
 ```bash
 source /opt/ros/jazzy/setup.bash
 servo=(/usr/bin/python3 -m rby1_mobipi.real.nav2_refinement

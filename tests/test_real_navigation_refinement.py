@@ -8,7 +8,7 @@ from unittest.mock import Mock, call, patch
 import cv2
 import numpy as np
 
-from rby1_mobipi.real.nav2_refinement import RosObservations, load_guard, rgb_image
+from rby1_mobipi.real.nav2_refinement import RosObservations, ZmqHeadCamera, camera_name, load_guard, rgb_image
 from rby1_mobipi.real.refinement_action import result_status
 from rby1_mobipi.real.cube_detection import CubeColorDetector
 from rby1_mobipi.real.refinement import (
@@ -405,6 +405,85 @@ class RefinementTest(unittest.TestCase):
         ros.stamp = lambda stamp: monotonic()
         ros.status(message)
         self.assertEqual(ros.nav_result, 4)
+
+
+class ZmqHeadCameraTest(unittest.TestCase):
+    def serve(self, replies):
+        import threading
+        import zmq
+
+        context = zmq.Context.instance()
+        server = context.socket(zmq.REP)
+        port = server.bind_to_random_port("tcp://127.0.0.1")
+        requests = []
+
+        def answer():
+            for reply in replies:
+                requests.append(server.recv_pyobj())
+                server.send_pyobj(reply)
+            server.close(linger=0)
+
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2.)
+        return f"127.0.0.1:{port}", requests
+
+    def test_frame_is_requested_after_settling_and_stamped_at_request(self):
+        from time import monotonic
+
+        frame = np.arange(2 * 3 * 4, dtype=np.uint8).reshape(2, 3, 4)
+        address, requests = self.serve([dict(head_rgb=frame, wrist_rgb=frame)])
+        camera = ZmqHeadCamera(address, "head_rgb", timeout_s=2.)
+        self.addCleanup(camera.close)
+        after = monotonic()
+        rgb, stamp = camera.head_rgb(after, after + 5.)
+        self.assertGreaterEqual(stamp, after + camera.settle_s)
+        np.testing.assert_array_equal(rgb, frame[..., :3])
+        self.assertEqual(requests, [{"type": "init"}])
+
+    def test_missing_stream_and_server_errors_are_rejected(self):
+        from time import monotonic
+
+        address, _ = self.serve([dict(wrist_rgb=np.zeros((2, 2, 3), np.uint8)), dict(type="error", msg="no camera")])
+        camera = ZmqHeadCamera(address, "head_rgb", settle_s=0., timeout_s=2.)
+        self.addCleanup(camera.close)
+        with self.assertRaisesRegex(ValueError, "head_rgb"):
+            camera.head_rgb(monotonic(), monotonic() + 5.)
+        with self.assertRaisesRegex(ValueError, "no camera"):
+            camera.head_rgb(monotonic(), monotonic() + 5.)
+
+    def test_unanswered_request_is_a_stale_image_and_socket_recovers(self):
+        import threading
+        from time import monotonic
+        import zmq
+
+        server = zmq.Context.instance().socket(zmq.REP)
+        port = server.bind_to_random_port("tcp://127.0.0.1")
+        self.addCleanup(server.close, 0)
+        camera = ZmqHeadCamera(f"127.0.0.1:{port}", "head_rgb", settle_s=0., timeout_s=.2)
+        self.addCleanup(camera.close)
+        with self.assertRaises(StopRefinement) as stop:
+            camera.head_rgb(monotonic(), monotonic() + 5.)
+        self.assertEqual(stop.exception.args[0], "stale_image")
+
+        def late_then_fresh():
+            server.recv_pyobj()
+            server.send_pyobj({})  # Reply to the abandoned request.
+            server.recv_pyobj()
+            server.send_pyobj(dict(head_rgb=np.full((1, 1, 3), 7, np.uint8)))
+
+        thread = threading.Thread(target=late_then_fresh, daemon=True)
+        thread.start()
+        camera.timeout_s = 2.
+        rgb, _ = camera.head_rgb(monotonic(), monotonic() + 5.)
+        thread.join(2.)
+        np.testing.assert_array_equal(rgb, [[[7, 7, 7]]])
+
+    def test_calibration_identity_names_the_zmq_stream(self):
+        self.assertEqual(camera_name(SimpleNamespace(camera_topic=None, camera_zmq="10.0.0.1:5555",
+                                                     camera_stream="head_rgb")), "zmq://10.0.0.1:5555/head_rgb")
+        self.assertEqual(camera_name(SimpleNamespace(camera_topic="/head/image", camera_zmq=None,
+                                                     camera_stream="head_rgb")), "/head/image")
 
 
 if __name__ == "__main__":

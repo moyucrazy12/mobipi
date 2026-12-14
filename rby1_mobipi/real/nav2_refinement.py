@@ -1,5 +1,8 @@
 """Attach visual refinement to the completion of an existing ROS 2 Nav2 goal.
 
+Head RGB comes from a ROS Image topic (--camera-topic) or from the lab ZMQ
+camera server (--camera-zmq). Joints and odometry always come from ROS.
+
 An active guard factory takes (node, command_head) and returns an adapter for
 the deployed motion authority. All deadlines use time.monotonic().
 
@@ -51,6 +54,72 @@ def rgb_image(msg):
     return frame if msg.encoding == "rgb8" else frame[..., ::-1]
 
 
+def add_camera_arguments(parser):
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--camera-topic", help="Stamped RGB or BGR head Image topic")
+    source.add_argument("--camera-zmq", metavar="HOST:PORT",
+                        help="Lab ZMQ camera server used by the WBC policy runners, e.g. 192.168.50.100:5555")
+    parser.add_argument("--camera-stream", default="head_rgb", help="Image key on the ZMQ camera server")
+
+
+def camera_name(args):
+    """Camera identity that calibrations are bound to."""
+    return args.camera_topic or f"zmq://{args.camera_zmq}/{args.camera_stream}"
+
+
+class ZmqHeadCamera:
+    """Request head frames from the lab ZMQ camera server.
+
+    The server answers {"type": "init"} with a pickled dict of uint8 RGB arrays
+    and sends no acquisition time. A request is sent only once settle_s has
+    passed since `after`, and the frame is stamped with the send time, so it
+    was captured after `after` when the server lags by less than settle_s.
+    """
+
+    def __init__(self, address, stream, *, settle_s=.1, timeout_s=.3):
+        import zmq
+
+        self.zmq, self.address, self.stream = zmq, address, stream
+        self.settle_s, self.timeout_s = settle_s, timeout_s
+        self.context = zmq.Context()
+        self.socket = None
+
+    def connect(self):
+        # A REQ socket cannot send again after a lost reply, so it is recreated.
+        if self.socket is not None:
+            self.socket.close(linger=0)
+        self.socket = self.context.socket(self.zmq.REQ)
+        self.socket.setsockopt(self.zmq.LINGER, 0)
+        self.socket.connect(f"tcp://{self.address}")
+
+    def head_rgb(self, after, deadline):
+        start = max(monotonic(), after + self.settle_s)
+        if start + self.timeout_s >= deadline:
+            raise StopRefinement("stale_image")
+        sleep(max(0., start - monotonic()))
+        if self.socket is None:
+            self.connect()
+        sent = monotonic()
+        self.socket.send_pyobj({"type": "init"})
+        if not self.socket.poll(int(1000 * self.timeout_s)):
+            self.connect()
+            raise StopRefinement("stale_image")
+        reply = self.socket.recv_pyobj()
+        if not isinstance(reply, dict) or reply.get("type") == "error":
+            raise ValueError(f"Camera server error: {reply.get('msg') if isinstance(reply, dict) else reply!r}")
+        frame = reply.get(self.stream)
+        if not isinstance(frame, np.ndarray) or frame.dtype != np.uint8 or frame.ndim != 3 \
+                or frame.shape[2] < 3 or min(frame.shape[:2]) <= 0:
+            raise ValueError(f"Camera server has no uint8 HxWx3 {self.stream!r} image")
+        return np.ascontiguousarray(frame[..., :3]), sent
+
+    def close(self):
+        if self.socket is not None:
+            self.socket.close(linger=0)
+            self.socket = None
+        self.context.term()
+
+
 def load_guard(spec, node, hardware):
     module, name = spec.split(":", maxsplit=1)
     guard = getattr(importlib.import_module(module), name)(node, hardware.command_head)
@@ -78,12 +147,16 @@ class RosObservations:
         self.nav_timeout = args.nav_timeout
         self.head_action = args.head_action
         self.nav_result = self.image = self.joints = self.odom = None
+        self.camera = None
+        if args.camera_topic is None:
+            self.camera = ZmqHeadCamera(args.camera_zmq, args.camera_stream)
         if self.goal_id is not None:
             node.create_subscription(GoalStatusArray, f"{args.nav_action.rstrip('/')}/_action/status",
                                      self.status, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        for kind, topic, name in ((Image, args.camera_topic, "image"),
-                                  (JointState, args.joint_topic, "joints"),
-                                  (Odometry, args.odom_topic, "odom")):
+        topics = [(JointState, args.joint_topic, "joints"), (Odometry, args.odom_topic, "odom")]
+        if self.camera is None:
+            topics.append((Image, args.camera_topic, "image"))
+        for kind, topic, name in topics:
             node.create_subscription(kind, topic, lambda msg, key=name: setattr(self, key, msg),
                                      qos_profile_sensor_data)
 
@@ -181,6 +254,9 @@ class RosObservations:
             raise StopRefinement("reference_posture_unverified") from error
 
     def head_rgb(self, after, deadline):
+        if getattr(self, "camera", None) is not None:
+            return self.camera.head_rgb(after, min(deadline, monotonic() + 1.))
+
         def fresh_image():
             image = self.image
             return image if self.fresh(image, after) else None
@@ -249,7 +325,7 @@ def main():
         return replay_sim(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__, epilog="Use sdk-sim --help to replay a proposal in Docker.")
     add_reference_arguments(parser)
-    parser.add_argument("--camera-topic", required=True, help="Stamped RGB or BGR head Image topic")
+    add_camera_arguments(parser)
     parser.add_argument("--fit-probes", type=Path, help="Fit supervised hardware samples offline")
     parser.add_argument("--calibration", type=Path)
     start = parser.add_mutually_exclusive_group()
@@ -280,11 +356,11 @@ def main():
 
     reference = load_cli_reference(args, parser)
     if args.fit_probes:
-        result = calibrate(reference, args.camera_topic, args.fit_probes)
+        result = calibrate(reference, camera_name(args), args.fit_probes)
         with args.calibration.open("x") as stream:
             json.dump(result, stream, indent=2)
         return
-    jacobian = read_calibration(args.calibration, reference, args.camera_topic) if args.calibration else None
+    jacobian = read_calibration(args.calibration, reference, camera_name(args)) if args.calibration else None
 
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
@@ -304,6 +380,7 @@ def main():
     stopping = Event()
     handlers = {sig: signal.signal(sig, lambda *_: stopping.set())
                 for sig in (signal.SIGINT, signal.SIGTERM)}
+    hardware = None
     try:
         hardware = RosObservations(rclpy, node, args, wait_tick=sleep)
         thread.start()
@@ -333,6 +410,8 @@ def main():
         if thread.is_alive():
             thread.join()
         executor.shutdown()
+        if hardware is not None and hardware.camera is not None:
+            hardware.camera.close()
         node.destroy_node()
         rclpy.try_shutdown()
         for sig, previous in handlers.items():
