@@ -311,8 +311,12 @@ the demo pose and refines it from each measured step, so no calibration file is
 needed. Motion uses the RB-Y1 ROS 2 driver (`stream_control` and `cmd_vel`);
 zero velocity is held between steps and on exit. It stops on a lost cube,
 posture change, divergence, odometry loss, or more than 6 cm or 10 degrees from
-the start by default. For larger offsets raise `--max-travel-cm` (at most 25),
-`--max-yaw-deg` (at most 15) and `--max-step-cm` (at most 3). There is no
+the start by default. After navigation, size the total travel from the Nav2
+goal tolerance with `--nav-tolerance XY_M YAW_RAD` or `--nav2-params FILE`:
+the bounds are `--tolerance-margin` (default 1.5) times the tolerance, capped at
+50 cm and 30 degrees. Pipelines can call `travel_limits(xy, yaw)` and pass the
+result to `LiveServo`. `--max-travel-cm`, `--max-yaw-deg` and `--max-step-cm`
+(at most 3) override explicitly. There is no
 clearance check: keep the base area clear and the emergency stop in reach.
 Without `--execute` it prints the first step only.
 

@@ -20,6 +20,7 @@ import argparse
 import json
 import signal
 from datetime import datetime
+from pathlib import Path
 from threading import Event, Thread
 from time import monotonic, sleep
 
@@ -38,6 +39,38 @@ PRIOR_JACOBIAN = np.array([[29.8, 51.9], [186.2, 31.6]])
 # Per-axis completion tolerance. Smaller turns are skipped: the base does not
 # respond to the very low angular rates they would need.
 STEP_TOLERANCE = np.array([.002, np.deg2rad(.3)])
+# Hard ceilings on total travel from the servo's start pose.
+MAX_TRAVEL_CEILING_M, MAX_YAW_CEILING_RAD = .5, np.deg2rad(30.)
+
+
+def nav2_goal_tolerance(path):
+    """Largest (xy_goal_tolerance, yaw_goal_tolerance) among the goal checkers in a Nav2 params file."""
+    import yaml
+
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if "xy_goal_tolerance" in node and "yaw_goal_tolerance" in node:
+                found.append((float(node["xy_goal_tolerance"]), float(node["yaw_goal_tolerance"])))
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(yaml.safe_load(Path(path).read_text()))
+    if not found:
+        raise ValueError(f"No goal checker with xy and yaw goal tolerances in {path}")
+    return max(xy for xy, _ in found), max(yaw for _, yaw in found)
+
+
+def travel_limits(xy_tolerance_m, yaw_tolerance_rad, margin=1.5):
+    """Total travel bounds that cover the Nav2 goal tolerance with a margin, within the hard ceilings."""
+    if not (xy_tolerance_m > 0 and yaw_tolerance_rad > 0 and 1. <= margin <= 3.):
+        raise ValueError("Nav2 tolerances must be positive and the margin between 1 and 3")
+    return (min(margin * xy_tolerance_m, MAX_TRAVEL_CEILING_M),
+            min(margin * yaw_tolerance_rad, MAX_YAW_CEILING_RAD))
 
 
 def relative_pose(origin, pose):
@@ -77,7 +110,8 @@ class LiveServo:
                  tolerance_px=1.5, max_iterations=40, timeout_s=300., clock=monotonic, pause=sleep,
                  cancelled=lambda: False, log=print):
         if not (0 < speed_mps <= .02 and 0 < turn_rate_rps <= np.deg2rad(3.) and 0 < max_step_m <= .03
-                and 0 < max_travel_m <= .25 and 0 < max_yaw_rad <= np.deg2rad(15.) and 0 < gain <= 1.):
+                and 0 < max_travel_m <= MAX_TRAVEL_CEILING_M and 0 < max_yaw_rad <= MAX_YAW_CEILING_RAD
+                and 0 < gain <= 1.):
             raise ValueError("Servo limits exceed the supervised low-speed envelope")
         self.step_limits = np.array([max_step_m, HARD_LIMITS[1]])
         self.hardware, self.reference, self.publish = hardware, reference, publish
@@ -275,8 +309,15 @@ def main():
     parser.add_argument("--tolerance-px", type=float, default=1.5)
     parser.add_argument("--speed-cm-s", type=float, default=1.)
     parser.add_argument("--turn-deg-s", type=float, default=1.)
-    parser.add_argument("--max-travel-cm", type=float, default=6.)
-    parser.add_argument("--max-yaw-deg", type=float, default=10.)
+    limits = parser.add_mutually_exclusive_group()
+    limits.add_argument("--nav2-params", type=Path,
+                        help="Nav2 params YAML; total travel is sized from its goal checker tolerances")
+    limits.add_argument("--nav-tolerance", nargs=2, type=float, metavar=("XY_M", "YAW_RAD"),
+                        help="Nav2 goal tolerances to size the total travel from")
+    parser.add_argument("--tolerance-margin", type=float, default=1.5,
+                        help="Total travel = margin x Nav2 tolerance (capped at 50 cm and 30 deg)")
+    parser.add_argument("--max-travel-cm", type=float, help="Explicit total travel bound (default 6)")
+    parser.add_argument("--max-yaw-deg", type=float, help="Explicit total yaw bound (default 10)")
     parser.add_argument("--max-step-cm", type=float, default=1., help="Forward step per iteration, at most 3")
     parser.add_argument("--max-iterations", type=int, default=40)
     args = parser.parse_args()
@@ -284,6 +325,15 @@ def main():
         parser.error("--move-to-posture moves the robot and requires --execute")
     if args.cube_color is None:
         parser.error("Live servoing tracks the cube; pass --cube-color")
+    travel_m, yaw_rad = .06, np.deg2rad(10.)
+    if args.nav2_params or args.nav_tolerance:
+        tolerance = nav2_goal_tolerance(args.nav2_params) if args.nav2_params else args.nav_tolerance
+        travel_m, yaw_rad = travel_limits(*tolerance, margin=args.tolerance_margin)
+    if args.max_travel_cm is not None:
+        travel_m = args.max_travel_cm / 100
+    if args.max_yaw_deg is not None:
+        yaw_rad = np.deg2rad(args.max_yaw_deg)
+    print(f"Total travel limit {100 * travel_m:.1f} cm, {np.rad2deg(yaw_rad):.1f} deg")
     reference = load_cli_reference(args, parser)
     # RosObservations reads these; live servoing never waits for Nav2 or moves the head.
     args.goal_id, args.nav_timeout, args.head_action = None, 1., args.trajectory_action
@@ -343,7 +393,7 @@ def main():
         servo = LiveServo(hardware, reference, publish, execute=args.execute,
                           speed_mps=args.speed_cm_s / 100, turn_rate_rps=np.deg2rad(args.turn_deg_s),
                           max_step_m=args.max_step_cm / 100,
-                          max_travel_m=args.max_travel_cm / 100, max_yaw_rad=np.deg2rad(args.max_yaw_deg),
+                          max_travel_m=travel_m, max_yaw_rad=yaw_rad,
                           tolerance_px=args.tolerance_px, max_iterations=args.max_iterations,
                           cancelled=stopping.is_set)
         result = servo.run()

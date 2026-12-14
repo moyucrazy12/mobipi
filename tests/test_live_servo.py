@@ -4,7 +4,10 @@ from types import SimpleNamespace
 import numpy as np
 
 from rby1_mobipi.experiments.image_registration import Alignment
-from rby1_mobipi.real.live_servo import PRIOR_JACOBIAN, LiveServo, broyden, relative_pose
+from rby1_mobipi.real.live_servo import (
+    MAX_TRAVEL_CEILING_M, MAX_YAW_CEILING_RAD, PRIOR_JACOBIAN, LiveServo, broyden, nav2_goal_tolerance,
+    relative_pose, travel_limits,
+)
 from rby1_mobipi.real.refinement import HARD_LIMITS, StopRefinement
 
 
@@ -104,10 +107,34 @@ class LiveServoTest(unittest.TestCase):
 
     def test_envelope_rejects_fast_or_long_settings(self):
         base = SimulatedBase(PRIOR_JACOBIAN, [0., 0.])
-        for options in (dict(speed_mps=.05), dict(max_step_m=.05), dict(max_travel_m=.3),
-                        dict(max_yaw_rad=np.deg2rad(20.))):
+        for options in (dict(speed_mps=.05), dict(max_step_m=.05), dict(max_travel_m=.6),
+                        dict(max_yaw_rad=np.deg2rad(35.))):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 servo_for(base, execute=True, **options)
+
+    def test_travel_limits_follow_the_nav2_goal_tolerance(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as folder:
+            params = Path(folder) / "nav2_params.yaml"
+            params.write_text("""controller_server:
+  ros__parameters:
+    general_goal_checker:
+      plugin: nav2_controller::SimpleGoalChecker
+      xy_goal_tolerance: 0.25
+      yaw_goal_tolerance: 0.25
+    FollowPath:
+      xy_goal_tolerance: 0.25
+""")
+            self.assertEqual(nav2_goal_tolerance(params), (.25, .25))
+            (params.parent / "empty.yaml").write_text("controller_server: {}\n")
+            with self.assertRaises(ValueError):
+                nav2_goal_tolerance(params.parent / "empty.yaml")
+        np.testing.assert_allclose(travel_limits(.25, .25), (.375, .375))
+        self.assertEqual(travel_limits(.5, .5), (MAX_TRAVEL_CEILING_M, MAX_YAW_CEILING_RAD))
+        with self.assertRaises(ValueError):
+            travel_limits(.25, .25, margin=.5)
 
     def test_dry_run_proposes_without_publishing(self):
         base = SimulatedBase(PRIOR_JACOBIAN, [-5.3, 3.9])
