@@ -549,7 +549,8 @@ def main():
     patch_scene_model_relocation(scene_dir)
     scene_run = find_scene_run(scene_dir, args.scene_model_step)
     print(f"[scene] {scene_run}")
-    scene_model = BatchSceneModel(str(scene_run), [intr])
+    scene_model = BatchSceneModel(str(scene_run), [intr], camera_pose_frame="dataset")
+    print("[scene] rendering camera poses in the transforms.json / Nav2 map frame")
 
     rel_p = torch.as_tensor(T_base_cam_gl[:3, 3], dtype=torch.float32, device="cuda")
     rel_R = torch.as_tensor(T_base_cam_gl[:3, :3], dtype=torch.float32, device="cuda")
@@ -621,6 +622,7 @@ def main():
         "T_base_cam_gl": T_base_cam_gl.tolist(),
         "intrinsics_224": intr,
         "scene_run": str(scene_run),
+        "camera_pose_frame": "dataset",
         "refs": [str(r) for r in args.ref],
         "args": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
     }

@@ -8,6 +8,7 @@
 **/*.pdf
 **/MUJOCO_LOG.TXT
 
+real_scene/
 logs/
 ckpts/
 data/

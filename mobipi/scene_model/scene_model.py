@@ -6,6 +6,7 @@ Utilities for running inference using a trained 3DGS model.
 import os
 import json
 from pathlib import Path
+import numpy as np
 import torch
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -13,8 +14,35 @@ from nerfstudio.cameras.cameras import Cameras, CameraType
 from nerfstudio.utils.eval_utils import eval_setup  # Assume this is imported correctly
 
 
+def dataset_to_model_transforms(saved, metadata, has_colmap):
+    """Recover normalization of the coordinate frame stored in transforms.json.
+
+    Nerfstudio's saved transform additionally includes original-source-to-dataset
+    conversion. Dataset-frame camera poses have already undergone that conversion.
+    """
+    applied = metadata.get("applied_transform")
+    if applied is None and has_colmap:
+        # Nerfstudio 1.1.5 infers this legacy conversion from colmap/sparse/0.
+        applied = [[0, 1, 0, 0], [1, 0, 0, 0], [0, 0, -1, 0]]
+
+    transform = np.eye(4)
+    transform[:3] = np.asarray(saved["transform"], dtype=float)[:3]
+    if applied is not None:
+        original_to_dataset = np.eye(4)
+        original_to_dataset[:3] = np.asarray(applied, dtype=float)[:3]
+        transform = transform @ np.linalg.inv(original_to_dataset)
+
+    applied_scale = float(metadata.get("applied_scale", 1.0))
+    if not np.isfinite(applied_scale) or applied_scale <= 0:
+        raise ValueError("applied_scale must be finite and positive")
+    return dict(saved, transform=transform[:3].tolist(), scale=saved["scale"] / applied_scale)
+
+
 class SceneModel:
-    def __init__(self, ckpt_dir, camera_intrinsics):
+    def __init__(self, ckpt_dir, camera_intrinsics, camera_pose_frame="original"):
+        """Use 'dataset' for poses in transforms.json, 'original' for source poses."""
+        if camera_pose_frame not in ("original", "dataset"):
+            raise ValueError("camera_pose_frame must be 'original' or 'dataset'")
         self.ckpt_dir = ckpt_dir
 
         config_path = os.path.join(ckpt_dir, "config.yml")
@@ -28,6 +56,13 @@ class SceneModel:
 
         with open(os.path.join(ckpt_dir, "dataparser_transforms.json")) as f:
             dataparser_transforms = json.load(f)
+        if camera_pose_frame == "dataset":
+            scene_dir = Path(config.pipeline.datamanager.data)
+            with (scene_dir / "transforms.json").open() as f:
+                metadata = json.load(f)
+            dataparser_transforms = dataset_to_model_transforms(
+                dataparser_transforms, metadata, (scene_dir / "colmap/sparse/0").exists()
+            )
         self.data_transforms = dataparser_transforms
 
         self.camera_intrinsics = camera_intrinsics
@@ -47,7 +82,8 @@ class SceneModel:
         device = extrinsics.device
         data_mat = torch.tensor(self.data_transforms["transform"], requires_grad=True).to(extrinsics.dtype).to(device)
         data_scale = torch.tensor(self.data_transforms["scale"], requires_grad=True).to(extrinsics.dtype).to(device)
-        model_extrinsics = data_mat @ extrinsics * data_scale
+        model_extrinsics = data_mat @ extrinsics
+        model_extrinsics[..., :3, 3] *= data_scale
 
         num_cameras = len(model_extrinsics)
 
@@ -118,13 +154,14 @@ class SceneModel:
 
 
 class BatchSceneModel:
-    def __init__(self, ckpt_dir, camera_intrinsics):
+    def __init__(self, ckpt_dir, camera_intrinsics, camera_pose_frame="original"):
         self.ckpt_dir = ckpt_dir
         self.camera_intrinsics = camera_intrinsics
         self.num_threads = len(camera_intrinsics)
 
         # Pre-initialize models
-        self.models = [SceneModel(ckpt_dir, camera_intrinsics[i]) for i in range(self.num_threads)]
+        self.models = [SceneModel(ckpt_dir, camera_intrinsics[i], camera_pose_frame=camera_pose_frame)
+                       for i in range(self.num_threads)]
 
     def render(self, extrinsics_list, image_size=128):
         results = []
