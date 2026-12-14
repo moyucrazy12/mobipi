@@ -301,7 +301,11 @@ def main():
     limits.add_argument("--nav-tolerance", nargs=2, type=float, metavar=("XY_M", "YAW_RAD"),
                         help="Nav2 goal tolerance: the travel limit is --tolerance-margin times it")
     limits.add_argument("--nav2-params", type=Path, help="Nav2 parameter file to read the goal tolerance from")
-    parser.add_argument("--tolerance-margin", type=float, default=1.5)
+    parser.add_argument("--tolerance-margin", type=float, default=1.5, help="1 to 3")
+    parser.add_argument("--max-travel-cm", type=float,
+                        help=f"travel limit instead of the one from the Nav2 tolerance, at most {MAX_TRAVEL_CEILING_M * 100:g}")
+    parser.add_argument("--max-yaw-deg", type=float,
+                        help=f"yaw limit instead of the one from the Nav2 tolerance, at most {np.rad2deg(MAX_YAW_CEILING_RAD):g}")
     parser.add_argument("--frames", type=int, default=5, help="frames per look")
     parser.add_argument("--speed-cm-s", type=float, default=1.)
     parser.add_argument("--turn-deg-s", type=float, default=2.)
@@ -312,7 +316,13 @@ def main():
 
     tolerance = tuple(args.nav_tolerance) if args.nav_tolerance else nav2_goal_tolerance(args.nav2_params)
     max_travel, max_yaw = travel_limits(*tolerance, margin=args.tolerance_margin)
-    max_travel, max_yaw = min(max_travel, MAX_TRAVEL_CEILING_M), min(max_yaw, MAX_YAW_CEILING_RAD)
+    if args.max_travel_cm is not None:
+        max_travel = args.max_travel_cm / 100
+    if args.max_yaw_deg is not None:
+        max_yaw = np.deg2rad(args.max_yaw_deg)
+    if not (0 < max_travel <= MAX_TRAVEL_CEILING_M and 0 < max_yaw <= MAX_YAW_CEILING_RAD):
+        parser.error(f"the travel limit has to be within {MAX_TRAVEL_CEILING_M * 100:g} cm and "
+                     f"{np.rad2deg(MAX_YAW_CEILING_RAD):g} deg")
     if args.execute and base_driver_running():
         parser.error("the base driver is running and would fight over the wheels: "
                      "bash <rby1_ros2_slam>/bringup/base_driver.sh stop")
