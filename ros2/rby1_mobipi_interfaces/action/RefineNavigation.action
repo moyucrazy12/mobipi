@@ -1,0 +1,12 @@
+# The caller owns navigation and sends this goal after successful arrival.
+# False requests a read-only comparison. True requires a deployed motion guard.
+bool execute_motion
+---
+# Start the policy only if the action succeeded and policy_ready is true.
+bool policy_ready
+string stop_reason
+string diagnostics_dir
+---
+uint8 observations
+# Negative means registration did not return a valid image error.
+float64 image_error_px

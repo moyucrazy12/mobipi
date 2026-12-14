@@ -155,3 +155,249 @@ RBY1_TEST_CONFIG="$CONFIG_DIR/faucet_config.json" python -m unittest discover -s
 
 Without `RBY1_TEST_CONFIG`, the two simulator checks are skipped; dataset and
 termination guards still run.
+
+## 7. Post-arrival refinement on the real RB-Y1
+
+For pipeline calls, use the `/rby1/refine_navigation` action server. The
+caller waits for successful Nav2 arrival, sends a `RefineNavigation` goal,
+and advances to the policy only if the action returns `SUCCEEDED` and
+`policy_ready: true`. The server does not subscribe to Nav2 goal status.
+Build and source its interface in a ROS workspace separate from Conda.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+ROS_BUILD_ROOT=$(mktemp -d /tmp/rby1-refinement-ros.XXXXXX)
+colcon --log-base "$ROS_BUILD_ROOT/log" build \
+  --base-paths ros2/rby1_mobipi_interfaces \
+  --build-base "$ROS_BUILD_ROOT/build" --install-base "$ROS_BUILD_ROOT/install"
+source "$ROS_BUILD_ROOT/install/setup.bash"
+PYTHONNOUSERSITE=1 /usr/bin/python3 -m rby1_mobipi.real.refinement_action \
+  --camera-topic "$HEAD_RGB_TOPIC" --reference "$DEMO_NPZ" --trusted-wbc \
+  --roi "$ROI_X" "$ROI_Y" "$ROI_W" "$ROI_H"
+```
+
+In another terminal with the same sourced interface, test the handoff after
+arrival with a read-only goal.
+
+```bash
+ros2 action send_goal /rby1/refine_navigation \
+  rby1_mobipi_interfaces/action/RefineNavigation '{execute_motion: false}'
+```
+
+The reference and calibration are selected when launching the server. Dry-run
+can succeed as an action while returning `policy_ready: false`. Motion goals
+require `execute_motion: true`, a measured `--calibration`, and an explicit
+deployed `--guard`. The guard must also implement
+`set_cancel_check(predicate)` and stop bounded moves when cancellation is
+requested. The current checkout provides the action server and the guard
+contract. It has no deployed robot motion guard.
+If the guarded backend reports unverified or out-of-bounds motion, or the
+server cannot verify that it stopped, the action aborts and the server rejects
+further active goals until restart. A shutdown signal rejects new goals and
+lets the in-flight goal enter its stop and verification path.
+
+### Standalone diagnostics
+
+Run from the MobiPi root with ROS 2 Jazzy and the existing lab navigation stack
+sourced. Use the same Python 3.12 environment as Jazzy, with compatible NumPy
+and OpenCV packages. Select a WBC demonstration by its local `sequence_*.npz`
+path. Its first head frame and named head and torso joint values define the
+reference. `--trusted-wbc` enables the pickle-backed WBC format for recordings
+from your own work. A plain NPZ with `rgb`, `joint_names`, and `joint_pos` arrays
+also works. Select a static-feature ROI as `x y width height` in the resized
+224×224 RGB image. Match the live stream's field of view to the recording.
+
+#### CubeInCup lab calibration
+
+For automatic setup, give the tool the training HDF5 and the color of the
+lab cube. Start with `--cube-color green`. The loader uses h5py to sample
+up to eight first frames from `mask/train` and
+verifies each against its original WBC recording for head and torso posture.
+Keep those recordings accessible at the paths in the dataset. Alternatively,
+pass one or more trusted first-frame NPZ paths with `--reference`.
+
+The color-and-shape detector searches the whole 224×224 image. It selects one actual training frame
+with an unambiguous cube detection near the median of the accepted training
+centers. That frame's box center is the target and its recorded joints
+define the posture. Live frames use the same color and shape settings. Use
+the same options for calibration and deployment. Keep the physical cube
+similar in apparent size and color to the reference. A same-color object
+with a similar shape can still be mistaken for the cube, so inspect the
+overlay during lab validation.
+
+The existing manipulation demos give a target image and posture. Their base
+odometry is nearly stationary within each take, so use separate measured
+probes to calibrate the pixel-to-motion mapping.
+
+```bash
+automatic=(--camera-topic "$HEAD_RGB_TOPIC" --training-hdf5 "$TRAIN_HDF5"
+           --trusted-wbc --cube-color green)
+
+# Fit using the supervised probe format below.
+PYTHONNOUSERSITE=1 /usr/bin/python3 -m rby1_mobipi.real.nav2_refinement \
+  "${automatic[@]}" --fit-probes "$PROBES_JSON" --calibration "$CUBE_CALIBRATION_JSON"
+
+# Start the read-only post-navigation action server.
+PYTHONNOUSERSITE=1 /usr/bin/python3 -m rby1_mobipi.real.refinement_action \
+  "${automatic[@]}" --calibration "$CUBE_CALIBRATION_JSON"
+```
+
+##### Standalone lab run without Nav2
+
+Position the base manually and set the head and torso to the recording posture.
+Source ROS 2 Jazzy and the lab driver workspace. Use the actual head color
+`sensor_msgs/msg/Image` topic with acquisition timestamps and the recording's
+field of view. The driver defaults are `/rby1/odom` and `/rby1/joint_states`.
+The following commands run from the MobiPi checkout. A portable first-frame
+NPZ needs only `rgb` (uint8 RGB), `joint_names` and `joint_pos` (radians).
+It also works on Jazzy installations without h5py.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+servo=(/usr/bin/python3 -m rby1_mobipi.real.nav2_refinement
+       --camera-topic "${HEAD_RGB_TOPIC:?set the stamped head color topic}"
+       --reference "${CUBE_REFERENCE_NPZ:?set the path to the recorded reference}" --cube-color green)
+export PYTHONNOUSERSITE=1
+
+# Read-only. Inspect cube_reference_and_live.png and the image error in refinement.json.
+"${servo[@]}" --manual-start
+
+# After collecting signed, measured probes as described below, fit once offline.
+"${servo[@]}" --fit-probes "$PROBES_JSON" --calibration "$CUBE_CALIBRATION_JSON"
+
+# Read-only. Print the first signed correction in cm and degrees.
+"${servo[@]}" --manual-start --calibration "$CUBE_CALIBRATION_JSON"
+```
+
+In the first run, `hardware_calibration_required` means the images were compared
+and a metric correction needs measured probes. `image_converged` means the cube
+centers are within 1.5 pixels. Inspect both boxes. A similar-colored distractor
+can satisfy this test. For a held-out check, move the base a measured distance
+from the tape mark with the cube fixed. The proposed correction should point
+back toward the mark. The controller applies gain and bounds to each step.
+
+Once a guarded hardware backend has been deployed and verified, use a
+single correction for the first active trial.
+
+```bash
+"${servo[@]}" --manual-start --mode active --steps 1 \
+  --calibration "$CUBE_CALIBRATION_JSON" --guard "${LAB_GUARD:?set the deployed module:factory}"
+```
+
+Manual active mode acquires the guard, verifies the preset head and torso,
+and observes the cube again after the correction. Each active run measures the current
+error and checks clearance. A discrepancy above 4 pixels between the observed
+and predicted cube center after a correction stops the run. With `--steps 1`,
+`iteration_limit` means the one-step budget ended outside image tolerance.
+The checkout supplies no physical guard. The in-tree scan merger can publish
+clear ranges with both scanners disconnected, so its output alone is unsuitable
+for clearance.
+
+##### SDK replay in Docker
+
+With the RB-Y1 SDK Python environment active, replay one saved dry-run
+proposal on a running `rainbowroboticsofficial/rby1-sim` container. Publish its
+SDK port to loopback only, for example `-p 127.0.0.1:55051:50051`. Use a private
+display for the simulator if it needs one.
+
+```bash
+python -m rby1_mobipi.real.nav2_refinement sdk-sim \
+  --container "$SIM_CONTAINER" --proposal "$DRY_RUN_DIR/refinement.json"
+```
+
+The command verifies the container through the local Docker daemon, sends a
+bounded forward/yaw pulse, commands zero velocity, and records the measured
+simulator odometry and post-stop drift. This is a one-shot replay with no live
+camera feedback. Real-robot execution still uses the guarded backend contract.
+
+##### Manual color tracker
+
+Use the first head frame of an approved CubeInCup demonstration at the desired
+pickup pose. In the 224×224 reference, choose one pixel on a saturated face of
+the cube. Set the ROI to cover everywhere the cube is expected to appear after
+navigation. With `--cube-seed X Y`, color is learned from the reference and the
+cube centroid is tracked automatically in every live image. Keep the same cube
+color, camera field of view, and head and torso posture. Missing or multiple
+plausible color blobs stop the comparison. A single similar-color distractor
+can still be mistaken for the cube, so inspect the overlay before trusting a
+proposal. This tracker evaluates the pickup cube alone.
+
+```bash
+common=(--camera-topic "$HEAD_RGB_TOPIC" --reference "$DEMO_NPZ" --trusted-wbc
+        --roi "$ROI_X" "$ROI_Y" "$ROI_W" "$ROI_H" --cube-seed "$CUBE_X" "$CUBE_Y")
+
+# Manual stationary check. Inspect cube_reference_and_live.png and refinement.json.
+PYTHONNOUSERSITE=1 /usr/bin/python3 -m rby1_mobipi.real.nav2_refinement \
+  "${common[@]}" --manual-start
+
+# After collecting signed, measured forward/yaw probes through the lab's
+# existing supervised procedure, fit the new 2×2 centroid Jacobian offline.
+PYTHONNOUSERSITE=1 /usr/bin/python3 -m rby1_mobipi.real.nav2_refinement \
+  "${common[@]}" --fit-probes "$PROBES_JSON" --calibration "$CUBE_CALIBRATION_JSON"
+
+# Preview corrections at a manually positioned, stationary pose.
+PYTHONNOUSERSITE=1 /usr/bin/python3 -m rby1_mobipi.real.nav2_refinement \
+  "${common[@]}" --manual-start --calibration "$CUBE_CALIBRATION_JSON"
+```
+
+The probe JSON format and motion limits are the same as below. Calibration must
+show that forward and yaw can be distinguished from the two centroid
+coordinates. Use the same `--cube-seed` when launching the ROS action server for
+a post-Nav2 dry-run.
+
+#### Scene matching after Nav2
+
+The observer attaches to a specific existing Nav2 goal UUID. Start navigation
+through the lab's existing workflow and obtain the UUID from the
+`NavigateToPose` action status. This command subscribes to status, odometry,
+joint states, and a stamped head image. Dry-run verifies a stationary base and
+matching posture using those topics and produces one proposed correction. With
+no calibration file it still logs the image match and reports that calibration
+is required if a correction would be needed. Position the reference posture
+through the existing lab workflow before dry-run.
+
+```bash
+PYTHONNOUSERSITE=1 /usr/bin/python3 -m rby1_mobipi.real.nav2_refinement \
+  --goal-id "$GOAL_UUID" --camera-topic "$HEAD_RGB_TOPIC" \
+  --reference "$DEMO_NPZ" --trusted-wbc --roi "$ROI_X" "$ROI_Y" "$ROI_W" "$ROI_H" \
+  --calibration "$CALIBRATION_JSON"
+```
+
+For supervised hardware calibration, use the lab's approved motion interface in
+a clear area with the reference posture. Collect before and after head RGB frames
+for measured signed forward and yaw probes about the reference. Record signed
+body-forward displacement in metres and body yaw displacement in radians,
+measured from odometry or the lab localization system. A stationary
+`--manual-start` run saves `initial_rgb.png` and the available odometry in
+`refinement.json`. These can supply each end of a supervised probe even
+before a calibration is available. Keep the cube fixed. Use positive forward
+along the robot's initial heading and positive yaw for a left turn.
+Probe magnitudes are
+limited to 1 cm and 2° per sample. Use independent probes in both directions of
+both axes and stop and verify the base before each capture. Store a JSON list of
+objects with `before` and `after` image paths relative to the sample file,
+`forward_m`, and `yaw_rad`. Replace the `--goal-id` argument above with
+`--fit-probes "$PROBES_JSON"` to fit and save a new calibration offline. Collect
+new measurements when the camera, reference, posture or ROI changes.
+
+For a robot positioned manually, replace `--goal-id "$GOAL_UUID"` with
+`--manual-start`. The node still verifies stationary odometry and the
+reference posture. Pass a standalone RGB image as `--reference` with
+`--reference-joints` pointing to a JSON object containing the recorded
+`head_0`, `head_1`, and `torso_0` through `torso_5` positions in radians.
+With a matching hardware calibration, `refinement.json` includes a
+`motion_preview` in centimeters and degrees. The preview extrapolates the
+local image model from one live frame for up to three steps and marks clearance
+as unchecked.
+
+Active use requires `--mode active --guard lab_module:factory` with the measured
+calibration and a deployed guarded motion backend. The backend factory contract
+is in `real/nav2_refinement.py`. It must own command arbitration and independently
+enforce the motion bounds and deadline, verify fresh obstacle coverage across
+the swept footprint including the rear, and handle EMO, faults and watchdog
+expiry. The backend can use the provided head-only `FollowJointTrajectory`
+callback after checking the head sweep. The in-tree velocity relay and merged
+scan do not provide this active safety contract. Default limits are three
+corrections and 1 cm translation per correction. `--steps` and
+`--max-translation-m` can lower those limits. Diagnostics are written under
+`experiment_results/VisualServoing/`.
