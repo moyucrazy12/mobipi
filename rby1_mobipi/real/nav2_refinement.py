@@ -133,7 +133,7 @@ def load_guard(spec, node, hardware):
 class RosObservations:
     """Read-only subscriptions to the running Nav2 and RB-Y1 stack."""
 
-    def __init__(self, ros, node, args, *, wait_tick=None):
+    def __init__(self, ros, node, args, *, wait_tick=None, camera=None):
         from action_msgs.msg import GoalStatus, GoalStatusArray
         from nav_msgs.msg import Odometry
         from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -147,8 +147,8 @@ class RosObservations:
         self.nav_timeout = args.nav_timeout
         self.head_action = args.head_action
         self.nav_result = self.image = self.joints = self.odom = None
-        self.camera = None
-        if args.camera_topic is None:
+        self.camera = camera
+        if self.camera is None and args.camera_topic is None:
             self.camera = ZmqHeadCamera(args.camera_zmq, args.camera_stream)
         if self.goal_id is not None:
             node.create_subscription(GoalStatusArray, f"{args.nav_action.rstrip('/')}/_action/status",
@@ -255,7 +255,7 @@ class RosObservations:
 
     def head_rgb(self, after, deadline):
         if getattr(self, "camera", None) is not None:
-            return self.camera.head_rgb(after, min(deadline, monotonic() + 1.))
+            return self.camera.head_rgb(after, min(deadline, monotonic() + 1. + self.camera.timeout_s))
 
         def fresh_image():
             image = self.image

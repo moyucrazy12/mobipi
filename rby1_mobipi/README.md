@@ -301,6 +301,29 @@ The checkout supplies no physical guard. The in-tree scan merger can publish
 clear ranges with both scanners disconnected, so its output alone is unsuitable
 for clearance.
 
+##### Live closed-loop servoing without calibration
+
+`rby1_mobipi.real.live_servo` drives the base onto the reference cube view in
+small, slow steps: verify stop and posture, compare a fresh head frame, step at
+most 1 cm and 2 degrees at 1 cm/s and 1 deg/s, and repeat until the cube centre
+is within 1.5 px. It starts from a pixel-per-motion prior fitted on lab runs near
+the demo pose and refines it from each measured step, so no calibration file is
+needed. Motion uses the RB-Y1 ROS 2 driver (`stream_control` and `cmd_vel`);
+zero velocity is held between steps and on exit. It stops on a lost cube,
+posture change, divergence, odometry loss, or more than 6 cm or 10 degrees from
+the start by default. For larger offsets raise `--max-travel-cm` (at most 25),
+`--max-yaw-deg` (at most 15) and `--max-step-cm` (at most 3). There is no
+clearance check: keep the base area clear and the emergency stop in reach.
+Without `--execute` it prints the first step only.
+
+```bash
+source /opt/ros/jazzy/setup.bash && source ../colcon_ws/install/setup.bash
+servo=(/usr/bin/python3 -m rby1_mobipi.real.live_servo --cube-color green
+       --camera-zmq localhost:5555 --reference "$CUBE_REFERENCE_NPZ")
+"${servo[@]}"            # dry run
+"${servo[@]}" --execute  # supervised motion
+```
+
 ##### SDK replay in Docker
 
 With the RB-Y1 SDK Python environment active, replay one saved dry-run
