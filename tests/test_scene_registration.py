@@ -8,9 +8,10 @@ import cv2
 import numpy as np
 
 from rby1_mobipi.real.scene_registration import (
-    HeadCamera, SceneRegistration, fit_se2, odometry_to_base, ransac_se2, render_moved_view, se2_inverse,
-    se2_matrix, turn_drive_turn)
-from rby1_mobipi.real.scene_servo import ZmqRgbd, intrinsics_from_json, load_demo_frame
+    HeadCamera, SceneRegistration, align_outlines, body_mask, fit_se2, odometry_to_base, pixel_points, ransac_se2,
+    render_moved_view, se2_inverse, se2_matrix, table_mask, turn_drive_turn)
+from rby1_mobipi.real.scene_servo import (
+    FrameReplay, ZmqRgbd, demo_registration, intrinsics_from_json, load_demo_frame, save_frames)
 
 PITCH = .611  # head_1 of the demos: the head looks down 35 deg
 INTRINSICS = (120., 160., 111.5, 111.5)
@@ -122,6 +123,137 @@ class SceneRegistrationTest(unittest.TestCase):
         self.assertFalse(any(np.all((uv > [30, 160]) & (uv < [60, 190])) for uv in estimate.reference_uv))
 
 
+class MaskTest(unittest.TestCase):
+    """The failure of 2026-12-15: the arms, fixed in the head image, outvoted a plain table 10 cm off."""
+
+    def setUp(self):
+        self.rgb, self.depth, self.camera = textured_scene()
+        self.plain = (128 + (self.rgb.astype(float) - 128) * .5).astype(np.uint8)  # a plain table: few features
+        self.grippers = self.camera.to_base(np.array([[45., 190.], [179., 190.]]), np.array([.45, .45]))
+        self.arms = [cv2.resize(textured_scene(seed=s)[0], (50, 40)) for s in (9, 11)]
+
+    def paint_arms(self, rgb, depth):
+        """Same pixels in demo and live, with network depth smeared far behind them (not near the grippers)."""
+        for arm, cols in zip(self.arms, (slice(20, 70), slice(154, 204))):
+            rgb[184:224, cols], depth[184:224, cols] = arm, 1.4
+
+    def test_arms_in_view_no_longer_fake_the_goal(self):
+        demo_rgb, demo_depth = self.plain.copy(), self.depth.copy()
+        self.paint_arms(demo_rgb, demo_depth)
+        moved = (0., -.1, 0.)
+        live_rgb, live_depth = render_moved_view(self.plain, self.depth, self.camera, moved)
+        self.paint_arms(live_rgb, live_depth)
+        unmasked = SceneRegistration(demo_rgb, demo_depth, self.camera, exclude_points=self.grippers)
+        self.assertLess(np.hypot(*unmasked.estimate(live_rgb, live_depth).goal[:2]), .01)  # "already there"
+        arms = body_mask(self.depth.shape, self.camera, self.grippers)
+        self.assertTrue(arms[190, 45] and arms[223, 45] and arms[190, 179] and not arms[100, 112])
+        masked = SceneRegistration(demo_rgb, demo_depth, self.camera, exclude_points=self.grippers, mask=~arms)
+        estimate = masked.estimate(live_rgb, live_depth)
+        np.testing.assert_allclose(estimate.goal[:2], se2_inverse(moved)[:2], atol=.005)
+
+    def test_table_mask_keeps_the_table_and_follows_it_when_the_room_changes(self):
+        mask, height = table_mask(self.depth, self.camera)
+        self.assertAlmostEqual(height, .85, delta=.01)
+        points, valid = pixel_points(self.depth, self.camera)
+        heights = points[:, 2].reshape(self.depth.shape)
+        self.assertTrue(mask[heights < .86].mean() > .95)  # the counter
+        self.assertFalse(mask[heights > 1.2].any())  # the wall well above it
+        moved = (-.06, .08, np.deg2rad(3))
+        live_rgb, live_depth = render_moved_view(self.rgb, self.depth, self.camera, moved)
+        live_points, _ = pixel_points(live_depth, self.camera)
+        room = (live_points[:, 2] > 1.2).reshape(self.depth.shape)
+        live_rgb[room] = textured_scene(seed=21)[0][room]  # the room behind the table changed
+        registration = SceneRegistration(self.rgb, self.depth, self.camera, mask=mask)
+        estimate = registration.estimate(live_rgb, live_depth)
+        np.testing.assert_allclose(estimate.goal[:2], se2_inverse(moved)[:2], atol=.005)
+
+    def test_demo_registration_anchors(self):
+        obs = {"head_ee_pos": (.136, 0., 1.359), "head_ee_quat": head_quaternion(), "base_pose": (0., 0., 0.),
+               "left_ee_pos": self.grippers[0], "right_ee_pos": self.grippers[1]}
+        _, table, height = demo_registration(self.rgb, self.depth, obs, INTRINSICS, anchor="table")
+        _, scene, none = demo_registration(self.rgb, self.depth, obs, INTRINSICS, anchor="scene")
+        self.assertAlmostEqual(height, .85, delta=.01)
+        self.assertIsNone(none)
+        self.assertFalse(table[190, 45] or scene[190, 45] or table[5, 112])  # arms never, room only in "scene"
+        self.assertTrue(scene[5, 112] and table[100, 112])
+        with self.assertRaises(ValueError):
+            demo_registration(self.rgb, self.depth, obs, INTRINSICS, anchor="room")
+
+    def test_no_table(self):
+        wall_only = np.full((224, 224), .8, np.float32)  # every pixel 0.8 m along the optical axis: no surface
+        camera = HeadCamera.from_head_pose(INTRINSICS, (.136, 0., 1.359), head_quaternion(pitch=0.))
+        self.assertEqual(table_mask(wall_only, camera), (None, None))
+
+
+def table_scene(table_seed=1):
+    """A head view of a table (0.72 m high, 0.6 x 0.65 m) standing on a textured floor."""
+    floor = cv2.resize(cv2.GaussianBlur(np.random.default_rng(0).integers(0, 255, (56, 56, 3)).astype(np.uint8),
+                                        (0, 0), 1.), (224, 224))
+    top = cv2.resize(cv2.GaussianBlur(np.random.default_rng(table_seed).integers(150, 255, (28, 28, 3))
+                                      .astype(np.uint8), (0, 0), 1.), (224, 224))
+    camera = HeadCamera.from_head_pose(INTRINSICS, (.136, 0., 1.359), head_quaternion())
+    v, u = np.mgrid[:224, :224].astype(float)
+    rays = np.stack([(u - camera.cx) / camera.fx, (v - camera.cy) / camera.fy, np.ones_like(u)], -1)
+    rays = rays @ camera.base_from_camera[:3, :3].T
+    origin = camera.base_from_camera[:3, 3]
+    to_table, to_floor = (.72 - origin[2]) / rays[..., 2], -origin[2] / rays[..., 2]
+    x, y = origin[0] + to_table * rays[..., 0], origin[1] + to_table * rays[..., 1]
+    on_table = (to_table > 0) & (x > .45) & (x < 1.05) & (y > -.35) & (y < .3)
+    return np.where(on_table[..., None], top, floor), np.where(on_table, to_table, to_floor).astype(np.float32), camera
+
+
+class TableOutlineTest(unittest.TestCase):
+    """The table's edge places the robot when nothing on the table looks like the demo any more."""
+
+    def test_finds_the_table_when_all_on_it_changed(self):
+        rgb, depth, camera = table_scene()
+        obs = {"head_ee_pos": (.136, 0., 1.359), "head_ee_quat": head_quaternion(), "base_pose": (0., 0., 0.),
+               "left_ee_pos": (.27, .28, .93), "right_ee_pos": (.27, -.28, .93)}
+        registration, _, height = demo_registration(rgb, depth, obs, INTRINSICS)
+        self.assertAlmostEqual(height, .72, delta=.005)
+        other = table_scene(table_seed=7)[0]
+        for moved in [(0., .1, 0.), (-.05, -.25, np.deg2rad(6)), (.08, .3, np.deg2rad(-8)), (0., 0., np.deg2rad(10))]:
+            with self.subTest(moved=moved):
+                live_rgb, live_depth = render_moved_view(rgb, depth, camera, moved)
+                points, _ = pixel_points(live_depth, camera)
+                top = (np.abs(points[:, 2] - .72) < .01).reshape(depth.shape)
+                live_rgb[top] = render_moved_view(other, depth, camera, moved)[0][top]
+                for scale in (1., .88):  # network depth with another scale
+                    estimate = registration.estimate(live_rgb, live_depth * scale)
+                    np.testing.assert_allclose(estimate.goal[:2], se2_inverse(moved)[:2], atol=.015)
+                    self.assertAlmostEqual(estimate.goal[2], se2_inverse(moved)[2], delta=np.deg2rad(.6))
+
+    def test_align_outlines(self):
+        rng = np.random.default_rng(3)
+        square = np.concatenate([np.column_stack([np.linspace(0, .6, 60), np.full(60, y)]) for y in (0., .5)]
+                                + [np.column_stack([np.full(50, x), np.linspace(0, .5, 50)]) for x in (0., .6)])
+        square += [.5, -.25]
+        goal = (.04, -.12, np.deg2rad(5))
+        m = se2_matrix(*goal)
+        live = square @ m[:2, :2].T + m[:2, 2] + rng.normal(0, .003, square.shape)
+        pose, fit = align_outlines(square, live[:150])  # part of the live outline is hidden
+        np.testing.assert_allclose(pose[:2], goal[:2], atol=.006)
+        self.assertAlmostEqual(pose[2], goal[2], delta=np.deg2rad(.5))
+        self.assertGreater(fit, .6)
+        self.assertEqual(align_outlines(square[:10], live), (None, 0.))
+
+
+class FrameReplayTest(unittest.TestCase):
+    def test_saved_frames_replay_in_order(self):
+        rgb, depth, _ = textured_scene()
+        with tempfile.TemporaryDirectory() as folder:
+            save_frames(Path(folder) / "a.npz", [(rgb, depth), (rgb[::-1].copy(), depth)])
+            save_frames(Path(folder) / "b.npz", [(rgb, None)])
+            save_frames(Path(folder) / "c.npz", [])
+            replay = FrameReplay([Path(folder) / n for n in ("a.npz", "b.npz", "c.npz")])
+            first, second, third = replay.read(), replay.read(), replay.read()
+            self.assertIsNone(replay.read())
+        np.testing.assert_array_equal(first[0], rgb)
+        np.testing.assert_array_equal(second[0], rgb[::-1])
+        np.testing.assert_allclose(first[1], depth)
+        self.assertIsNone(third[1])
+
+
 class TurnDriveTurnTest(unittest.TestCase):
     @staticmethod
     def execute(segments):
@@ -145,11 +277,15 @@ class TurnDriveTurnTest(unittest.TestCase):
         self.assertEqual(turn_drive_turn(0., 0., 0.), [])
         self.assertEqual(turn_drive_turn(0., .03, 0.)[0][0], "drive")  # backs up first
         self.assertLess(turn_drive_turn(0., .03, 0.)[0][1], 0)
-        pose, along = np.eye(3), []  # a goal behind is reached backwards, never by passing it
-        for kind, value in turn_drive_turn(-.07, .04, 0., max_heading_rad=np.deg2rad(25)):
-            pose = pose @ (se2_matrix(value, 0, 0) if kind == "drive" else se2_matrix(0, 0, value))
-            along.append(pose[0, 2])
-        self.assertGreaterEqual(min(along), -.07 - 1e-9)
+        # Never further forward (towards the table) than the start or the goal: 2026-12-15 a goal at x -0.1 cm,
+        # y +12.8 cm started with a 27 cm drive forward, towards the table.
+        for goal in [(-.001, .128, 0.), (-.07, .04, 0.), (.05, -.06, np.deg2rad(4)), (0., .03, 0.), (-.2, 0., 0.)]:
+            with self.subTest(goal=goal):
+                pose, along = np.eye(3), []
+                for kind, value in turn_drive_turn(*goal, max_heading_rad=np.deg2rad(25)):
+                    pose = pose @ (se2_matrix(value, 0, 0) if kind == "drive" else se2_matrix(0, 0, value))
+                    along.append(pose[0, 2])
+                self.assertLessEqual(max(along), max(0., goal[0]) + 1e-9)
 
 
 class DemoAndCameraTest(unittest.TestCase):

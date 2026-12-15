@@ -27,9 +27,10 @@ import cv2
 import numpy as np
 
 from rby1_mobipi.paths import experiment_root
-from rby1_mobipi.real.scene_registration import (
-    HeadCamera, SceneRegistration, odometry_to_base, se2_matrix, turn_drive_turn)
-from rby1_mobipi.real.scene_servo import HEAD_INTRINSICS_224, ZmqRgbd, describe, load_demo_frame, match_image
+from rby1_mobipi.real.scene_registration import se2_matrix, turn_drive_turn
+from rby1_mobipi.real.scene_servo import (
+    ANCHORS, HEAD_INTRINSICS_224, ZmqRgbd, demo_registration, describe, load_demo_frame, mask_image, match_image,
+    save_frames)
 
 MODEL_A_JOINTS = ["right_wheel", "left_wheel", *(f"torso_{i}" for i in range(6)),
                   *(f"right_arm_{i}" for i in range(7)), *(f"left_arm_{i}" for i in range(7)), "head_0", "head_1"]
@@ -129,7 +130,7 @@ class SceneDrive:
                  turn_rate_rps=np.deg2rad(2), tolerance_m=.015, tolerance_rad=np.deg2rad(1.),
                  max_travel_m=.15, max_yaw_rad=np.deg2rad(15), max_heading_rad=np.deg2rad(25), max_looks=6,
                  posture_tolerance_rad=.03, settle_s=.6, clock=monotonic, pause=sleep, cancelled=lambda: False,
-                 log=print, on_look=None):
+                 log=print, on_look=None, adapt_gains=True):
         if not (0 < speed_mps <= MAX_SPEED_MPS and 0 < turn_rate_rps <= MAX_TURN_RPS
                 and 0 < max_travel_m <= MAX_TRAVEL_CEILING_M and 0 < max_yaw_rad <= MAX_YAW_CEILING_RAD):
             raise ValueError("speed, turn rate or travel limit outside the supervised envelope")
@@ -144,6 +145,8 @@ class SceneDrive:
         self.on_look = on_look or (lambda *_: None)
         self.track = np.eye(3)  # where the base is relative to its start, from the measured segments
         self.looks, self.segments = [], []
+        # Camera-seen motion over odometry motion, per axis (x, y, yaw); the next steps are divided by it.
+        self.adapt_gains, self.gains = adapt_gains, np.ones(3)
 
     # -- sensing ------------------------------------------------------------------------------------------
     def check_posture(self):
@@ -156,28 +159,35 @@ class SceneDrive:
     def look(self):
         """The demo's base pose in the current base frame, from several frames, or Stop."""
         self.check_posture()
-        goals, last = [], None
+        goals, last, frames, last_any, methods = [], None, [], None, []
+        index = len(self.looks)
         for _ in range(2 * self.frames):
             if self.cancelled():
                 raise Stop("cancelled")
             frame = self.camera.read()
             if frame is None:
                 continue
+            frames.append(frame)
             estimate = self.registration.estimate(*frame)
+            last_any = (frame[0], estimate)
             if estimate.goal is not None:
                 goals.append(estimate.goal)
+                methods.append(estimate.method)
                 last = (frame[0], estimate)
             if len(goals) >= self.frames:
                 break
         if len(goals) < (self.frames + 1) // 2:
+            self.on_look(index, last or last_any, frames)  # the frames of a failed look are the ones to replay
             raise Stop(f"no_estimate (only {len(goals)} frames gave one)")
         goal, spread = combine(goals)
         if spread[0] > .02 or spread[1] > .02 or spread[2] > np.deg2rad(2):
+            self.on_look(index, last, frames)
             raise Stop(f"unstable_estimate (spread {spread[0] * 100:.1f} cm, {spread[1] * 100:.1f} cm, "
                        f"{np.rad2deg(spread[2]):.1f} deg)")
-        record = {"goal": goal, "spread": spread, "frames": len(goals), "pose": self.tracked()}
+        method = "/".join(f"{methods.count(m)} {m}" for m in sorted(set(methods)))
+        record = {"goal": goal, "spread": spread, "frames": len(goals), "method": method, "pose": self.tracked()}
         self.looks.append(record)
-        self.on_look(len(self.looks) - 1, last)
+        self.on_look(index, last, frames)
         return goal
 
     # -- motion -------------------------------------------------------------------------------------------
@@ -238,18 +248,48 @@ class SceneDrive:
         self.segments.append({"kind": kind, "target": target, "done": x if kind == "drive" else yaw,
                               "odometry_start": start, "odometry_end": end})
 
+    # Seen on the robot (2026-12-15): between looks the camera saw ~1.6x the sideways and ~1.2x the turning
+    # motion that odometry reported, so every correction overshot and the base went back and forth. Whether
+    # the wheels or the camera's scale are off, the demo pose stays where the camera sees what the demo saw;
+    # only the step size is wrong. So each step's motion, seen by both, rescales the following steps.
+    # The gains only ever shrink steps (1 to 2): a wrong estimate must not make the base move further. On the
+    # robot (2026-12-15) one look after a move disagreed with odometry in direction, a gain of 0.5 doubled the
+    # next sideways step and the base headed for the table.
+    GAIN_RANGE = (1., 2.)
+    # Each step covers this share of the estimated offset: an error of the estimate or the wheels then leaves the
+    # base short of the goal, and the next step goes on the same way instead of coming back (no overshoot).
+    STEP_FRACTION = .8
+    GAIN_MIN_MOTION = (.02, .02, np.deg2rad(1.5))  # smaller motions are too noisy to compare
+
+    def update_gains(self, before, after, moved):
+        """From the goals of two looks and the odometry motion between them (3x3)."""
+        seen = se2_matrix(*before) @ np.linalg.inv(se2_matrix(*after))
+        seen = np.array([seen[0, 2], seen[1, 2], np.arctan2(seen[1, 0], seen[0, 0])])
+        odometry = np.array([moved[0, 2], moved[1, 2], np.arctan2(moved[1, 0], moved[0, 0])])
+        for k in range(3):
+            if abs(odometry[k]) < self.GAIN_MIN_MOTION[k] or seen[k] * odometry[k] <= 0:
+                continue  # too small to compare, or camera and wheels disagree on the direction: no evidence
+            ratio = float(np.clip(seen[k] / odometry[k], *self.GAIN_RANGE))
+            self.gains[k] = ratio if self.gains[k] == 1. else float(np.sqrt(self.gains[k] * ratio))
+
     # -- loop ---------------------------------------------------------------------------------------------
     def run(self):
-        reason, previous, slow = None, None, 0
+        reason, previous, slow, last = None, None, 0, None
         try:
             for i in range(self.max_looks):
                 x, y, yaw = self.look()
+                if self.adapt_gains and last is not None:
+                    self.update_gains(last[0], (x, y, yaw), np.linalg.inv(last[1]) @ self.track)
+                last = ((x, y, yaw), self.track.copy())
+                self.looks[-1]["gains"] = self.gains.tolist()
                 error = max(np.hypot(x, y) / self.tolerance[0], abs(yaw) / self.tolerance[1])
-                segments = turn_drive_turn(x, y, yaw, max_heading_rad=self.max_heading,
+                step = np.array([x, y, yaw]) * self.STEP_FRACTION / self.gains
+                segments = turn_drive_turn(*step, max_heading_rad=self.max_heading,
                                            lateral_tolerance_m=self.tolerance[0] / 2)
                 segments = [s for s in segments if abs(s[1]) >= (MIN_DRIVE_M if s[0] == "drive" else MIN_TURN_RAD)]
+                gains = "" if np.all(self.gains == 1.) else " /gains " + " ".join(f"{g:.2f}" for g in self.gains)
                 self.log(f"[{i}] demo pose at x {x * 100:+.1f} cm, y {y * 100:+.1f} cm, yaw {np.rad2deg(yaw):+.1f} deg"
-                         f" -> {describe(segments)}")
+                         f" ({self.looks[-1]['method']}){gains} -> {describe(segments)}")
                 if error <= 1.:
                     reason = "converged"
                     break
@@ -296,6 +336,8 @@ def main():
     parser.add_argument("--model", default="a")
     parser.add_argument("--demo-camera", choices=tuple(HEAD_INTRINSICS_224), default="720")
     parser.add_argument("--live-camera", choices=tuple(HEAD_INTRINSICS_224), default="720")
+    parser.add_argument("--anchor", choices=ANCHORS, default="table",
+                        help="demo features from the table only (default) or the whole scene; never the arms")
     parser.add_argument("--execute", action="store_true", help="drive the base (supervised, e-stop in hand)")
     limits = parser.add_mutually_exclusive_group(required=True)
     limits.add_argument("--nav-tolerance", nargs=2, type=float, metavar=("XY_M", "YAW_RAD"),
@@ -328,10 +370,14 @@ def main():
                      "bash <rby1_ros2_slam>/bringup/base_driver.sh stop")
 
     rgb, depth, obs = load_demo_frame(args.demo)
-    camera = HeadCamera.from_recording(HEAD_INTRINSICS_224[args.demo_camera], obs)
-    registration = SceneRegistration(
-        rgb, depth, camera, live_camera=camera.with_intrinsics(HEAD_INTRINSICS_224[args.live_camera]),
-        exclude_points=odometry_to_base([obs["left_ee_pos"], obs["right_ee_pos"]], obs["base_pose"]))
+    try:
+        registration, mask, table_height = demo_registration(
+            rgb, depth, obs, HEAD_INTRINSICS_224[args.demo_camera], HEAD_INTRINSICS_224[args.live_camera],
+            args.anchor)
+    except ValueError as error:
+        parser.error(str(error))
+    table = f", table at {table_height:.2f} m" if table_height is not None else ""
+    print(f"Demo: {len(registration.keypoints)} keypoints ({args.anchor}{table})")
     posture = {name: float(value) for name, value in zip(MODEL_A_JOINTS, np.asarray(obs["joint_pos"], dtype=float))
                if name in POSTURE_JOINTS}
     print(f"Travel limit {max_travel * 100:.1f} cm, {np.rad2deg(max_yaw):.1f} deg "
@@ -343,9 +389,12 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopping.set())
 
-    def save_look(i, last):
+    cv2.imwrite(str(output / "reference.png"), mask_image(rgb, mask, registration.keypoints))
+
+    def save_look(i, last, frames):
         if last is not None:
             cv2.imwrite(str(output / f"look_{i:02d}.png"), match_image(rgb, last[0], last[1]))
+        save_frames(output / f"look_{i:02d}_frames.npz", frames)  # replay: scene_servo --replay
 
     source = ZmqRgbd(args.camera_zmq)
     base = SdkBase(args.robot_address, args.model)

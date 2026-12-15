@@ -6,6 +6,10 @@ The head and torso have to be in the demo's posture (the pipeline's demo_pose st
 live_servo), as the demo's head pose is used for the live frames too.
 
   python -m rby1_mobipi.real.scene_servo --demo RECORDING --camera-zmq localhost:5555
+
+Offline, on the live frames a scene_drive run saved (look_*_frames.npz in its output folder):
+
+  python -m rby1_mobipi.real.scene_servo --demo RECORDING --replay DRIVE_FOLDER/look_*_frames.npz --save
 """
 
 from __future__ import annotations
@@ -22,7 +26,13 @@ import numpy as np
 
 from rby1_mobipi.paths import experiment_root
 from rby1_mobipi.real.refinement import read_wbc_array
-from rby1_mobipi.real.scene_registration import HeadCamera, SceneRegistration, odometry_to_base, turn_drive_turn
+from rby1_mobipi.real.scene_registration import (
+    HeadCamera, SceneRegistration, body_mask, odometry_to_base, table_mask, table_outline, table_surface,
+    turn_drive_turn)
+
+# What the demo features may come from: "table", the table the task is on and what stands on it (default), or
+# "scene", everything but the robot's arms (the room around the table changes between days).
+ANCHORS = ("table", "scene")
 
 
 # The head camera: a ZED (factory calibration /usr/local/zed/settings/SN35663851.conf on the Jetson), rectified
@@ -54,6 +64,74 @@ def load_demo_frame(path: Path, depth_scale=.001, bgr=True):
     with np.load(path.parent / obs["head_depth"], allow_pickle=False) as frame:
         depth = frame["frame"].reshape(rgb.shape[:2]).astype(np.float32) * depth_scale
     return np.ascontiguousarray(rgb[..., ::-1] if bgr else rgb), depth, obs
+
+
+def demo_registration(rgb, depth, obs, intrinsics, live_intrinsics=None, anchor="table"):
+    """The registration of a demo's first frame, without the robot's arms and, by default, only on the table.
+
+    Returns (registration, mask of the demo pixels it may use, table height [m] or None). Raises ValueError when
+    the anchor is "table" and the demo's depth shows no table.
+    """
+    if anchor not in ANCHORS:
+        raise ValueError(f"anchor {anchor!r}, expected one of {ANCHORS}")
+    camera = HeadCamera.from_recording(intrinsics, obs)
+    grippers = odometry_to_base([obs["left_ee_pos"], obs["right_ee_pos"]], obs["base_pose"])
+    arms = body_mask(depth.shape, camera, grippers)
+    mask, table_height, outline = ~arms, None, {}
+    if anchor == "table":
+        table, table_height = table_mask(depth, camera)
+        if table is None:
+            raise ValueError("no table found in the demo's depth: use the anchor 'scene'")
+        mask &= table
+        surface, _ = table_surface(depth, camera)
+        outline = {"outline": table_outline(surface, camera, table_height, arms), "outline_height": table_height,
+                   "ignore": arms}
+    registration = SceneRegistration(rgb, depth, camera, mask=mask, exclude_points=grippers,
+                                     live_camera=camera.with_intrinsics(live_intrinsics or intrinsics), **outline)
+    return registration, mask, table_height
+
+
+def mask_image(rgb, mask, keypoints=()):
+    """The demo frame (RGB) with the part the registration leaves out darkened and its features as dots."""
+    canvas = rgb[..., ::-1].copy()
+    canvas[~mask] //= 3
+    canvas = cv2.resize(canvas, None, fx=2, fy=2, interpolation=cv2.INTER_NEAREST)
+    for u, v in np.asarray(keypoints).reshape(-1, 2):
+        cv2.circle(canvas, (int(round(2 * u)), int(round(2 * v))), 2, (0, 200, 0), -1)
+    return canvas
+
+
+def save_frames(path: Path, frames):
+    """Live (rgb, depth or None) frames as one .npz, for FrameReplay."""
+    rgb = np.stack([f[0] for f in frames]) if frames else np.zeros((0, 224, 224, 3), np.uint8)
+    has_depth = bool(frames) and all(f[1] is not None for f in frames)
+    depth = np.stack([f[1] for f in frames]).astype(np.float32) if has_depth else np.zeros(0, np.float32)
+    np.savez_compressed(path, rgb=rgb, depth=depth, has_depth=has_depth)
+
+
+class FrameReplay:
+    """Saved live frames (save_frames) in place of the camera server; read() gives None after the last one."""
+
+    def __init__(self, paths):
+        self.frames = []
+        for path in paths:
+            with np.load(path, allow_pickle=False) as data:
+                depths = list(data["depth"]) if bool(data["has_depth"]) else [None] * len(data["rgb"])
+                self.frames += list(zip(data["rgb"], depths))
+        self.index = 0
+
+    @property
+    def exhausted(self):
+        return self.index >= len(self.frames)
+
+    def read(self):
+        if self.exhausted:
+            return None
+        self.index += 1
+        return self.frames[self.index - 1]
+
+    def close(self):
+        pass
 
 
 def intrinsics_from_json(path: Path, image_size=(224, 224)):
@@ -127,7 +205,12 @@ def match_image(reference_rgb, live_rgb, estimate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--demo", type=Path, required=True, help="WBC recording folder or .npz (trusted)")
-    parser.add_argument("--camera-zmq", required=True, metavar="HOST:PORT")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--camera-zmq", metavar="HOST:PORT")
+    source.add_argument("--replay", type=Path, nargs="+", metavar="NPZ",
+                        help="live frames saved by scene_drive (look_*_frames.npz) instead of the camera")
+    parser.add_argument("--anchor", choices=ANCHORS, default="table",
+                        help="demo features from the table only (default) or the whole scene; never the arms")
     parser.add_argument("--demo-camera", choices=tuple(HEAD_INTRINSICS_224), default="720",
                         help="ZED resolution the demo was recorded with")
     parser.add_argument("--live-camera", choices=tuple(HEAD_INTRINSICS_224), default="720",
@@ -147,16 +230,17 @@ def main():
     given = (intrinsics_from_json(args.intrinsics_json, rgb.shape[:2]) if args.intrinsics_json
              else tuple(args.intrinsics) if args.intrinsics else None)
     intrinsics = given or HEAD_INTRINSICS_224[args.demo_camera]
-    camera = HeadCamera.from_recording(intrinsics, obs)
-    live_camera = camera.with_intrinsics(given or HEAD_INTRINSICS_224[args.live_camera])
-    grippers = odometry_to_base([obs["left_ee_pos"], obs["right_ee_pos"]], obs["base_pose"])
-    registration = SceneRegistration(rgb, depth, camera, live_camera=live_camera, exclude_points=grippers)
-    print(f"Demo {args.demo}: {len(registration.keypoints)} keypoints; intrinsics demo "
-          f"{', '.join(f'{v:.1f}' for v in intrinsics)}, live {', '.join(f'{v:.1f}' for v in (live_camera.fx, live_camera.fy, live_camera.cx, live_camera.cy))}")
+    live_intrinsics = given or HEAD_INTRINSICS_224[args.live_camera]
+    registration, mask, table_height = demo_registration(rgb, depth, obs, intrinsics, live_intrinsics, args.anchor)
+    table = f", table at {table_height:.2f} m" if table_height is not None else ""
+    print(f"Demo {args.demo}: {len(registration.keypoints)} keypoints ({args.anchor}{table}); intrinsics demo "
+          f"{', '.join(f'{v:.1f}' for v in intrinsics)}, live {', '.join(f'{v:.1f}' for v in live_intrinsics)}")
     output = experiment_root() / "VisualServoing" / f"scene_{datetime.now():%Y%m%d_%H%M%S_%f}"
     if args.save:
         output.mkdir(parents=True)
-    source = ZmqRgbd(args.camera_zmq, depth_scale=args.depth_scale)
+        cv2.imwrite(str(output / "reference.png"), mask_image(rgb, mask, registration.keypoints))
+    source = FrameReplay(args.replay) if args.replay else ZmqRgbd(args.camera_zmq, depth_scale=args.depth_scale)
+    period = 0. if args.replay else args.period
     records = []
     try:
         i = 0
@@ -164,6 +248,8 @@ def main():
             start = monotonic()
             frame = source.read()
             if frame is None:
+                if args.replay:
+                    break
                 print("Camera reply timed out")
                 continue
             live_rgb, live_depth = frame
@@ -180,14 +266,15 @@ def main():
                 records.append({"goal": estimate.goal, "matches": estimate.matches, "inliers": estimate.inliers,
                                 "rms_px": estimate.rms_px})
             i += 1
-            sleep(max(0., args.period - (monotonic() - start)))
+            sleep(max(0., period - (monotonic() - start)))
     except KeyboardInterrupt:
         pass
     finally:
         source.close()
         if args.save:
             (output / "estimates.json").write_text(json.dumps(
-                {"demo": str(args.demo), "intrinsics": intrinsics, "estimates": records}, indent=2))
+                {"demo": str(args.demo), "anchor": args.anchor, "intrinsics": intrinsics, "estimates": records},
+                indent=2))
             print(f"Saved {output}")
 
 
